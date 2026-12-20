@@ -33,30 +33,32 @@
   }
 
   /* -------------------------------------------------------------- presets */
+  // v5: dehaze is now staged FIRST (water-veil black point), then channel gains, then
+  // guard-railed red restoration / tint so cyan-blue Jeju water stays blue (never violet).
   var PRESETS = {
     shallow: {
       label: '얕은 물 (0~10m)',
-      strength: 0.72, redBoost: 0.40, tint: 0.10, blueSuppress: 0.18,
-      contrast: 1.08, saturation: 1.14, dehaze: 0.16,
-      gains: [1.22, 1.03, 0.96], haze: [0.06, 0.22, 0.30]
+      strength: 0.60, redBoost: 0.45, tint: 0.08, blueSuppress: 0.08,
+      contrast: 1.04, saturation: 1.03, dehaze: 0.26,
+      gains: [1.35, 1.02, 0.99], haze: [0.05, 0.14, 0.16]
     },
     deep: {
       label: '깊은 물 (10~30m)',
-      strength: 1.02, redBoost: 0.88, tint: 0.30, blueSuppress: 0.40,
-      contrast: 1.18, saturation: 1.22, dehaze: 0.32,
-      gains: [1.75, 1.08, 0.88], haze: [0.04, 0.20, 0.34]
+      strength: 0.95, redBoost: 0.85, tint: 0.28, blueSuppress: 0.18,
+      contrast: 1.08, saturation: 1.05, dehaze: 0.42,
+      gains: [1.70, 1.06, 1.00], haze: [0.05, 0.14, 0.16]
     },
     green: {
       label: '초록 물 (제주·탁한 물)',
-      strength: 1.04, redBoost: 0.74, tint: 0.58, blueSuppress: 0.14,
-      contrast: 1.18, saturation: 1.12, dehaze: 0.32,
-      gains: [1.55, 0.95, 1.0], haze: [0.06, 0.28, 0.22]
+      strength: 1.00, redBoost: 0.70, tint: 0.46, blueSuppress: 0.08,
+      contrast: 1.06, saturation: 1.03, dehaze: 0.40,
+      gains: [1.55, 1.00, 1.00], haze: [0.05, 0.14, 0.16]
     },
     original: {
       label: '원본',
       strength: 0, redBoost: 0, tint: 0, blueSuppress: 0,
       contrast: 1, saturation: 1, dehaze: 0,
-      gains: [1, 1, 1], haze: [0.05, 0.20, 0.30]
+      gains: [1, 1, 1], haze: [0.05, 0.14, 0.16]
     }
   };
 
@@ -155,39 +157,47 @@
     '  float s = clamp(u_strength, 0.0, 1.5);',
     '  vec3 c = orig;',
     '',
-    '  // 1) per-channel restoration gains (red is absorbed first in water)',
-    '  c *= pow(max(u_gains, vec3(0.05)), vec3(s));',
-    '',
-    '  // 2) red recovery derived from luminance and blue/green light, with highlight protection',
-    '  float l = luma(c);',
-    '  float rb = u_redBoost * min(s, 1.35);',
-    '  float derivedR = (l * 1.0 + (c.g * 0.5 + c.b * 0.5) * 0.32) * (0.55 + 0.45 * rb);',
-    '  float protect = 1.0 - smoothstep(0.70, 1.0, c.r);',
-    '  c.r += max(derivedR - c.r, 0.0) * rb * 0.36 * protect;',
-    '  c.r = mix(c.r, sqrt(max(c.r, 0.0)) * 0.98, rb * 0.06);',
-    '',
-    '  // 3) cyan/green cast removal: tint (+ magenta / - green) and blue suppression',
-    '  float t = u_tint * min(s, 1.25);',
-    '  float gExcess = max(c.g - max(c.r, c.b), 0.0);',
-    '  c.g -= gExcess * 0.55 * max(t, 0.0);',
-    '  c.r *= 1.0 + 0.16 * t;',
-    '  c.b *= 1.0 + 0.06 * t;',
-    '  c.g *= 1.0 - 0.16 * t;',
-    '',
-    '  float bs = u_blueSuppress * min(s, 1.25);',
-    '  float bExcess = max(c.b - max(c.r, c.g), 0.0);',
-    '  c.b -= bExcess * 0.40 * max(bs, 0.0);',
-    '  c.b *= 1.0 - 0.15 * bs;',
-    '  c.b *= 1.0 - 0.08 * min(bs, 0.0);',
-    '  c.r *= 1.0 + 0.05 * max(bs, 0.0);',
-    '',
-    '  // 4) dehaze: remove the cyan/blue veil estimated from the darkest pixels',
-    '  float d = clamp(u_dehaze * s, 0.0, 1.0) * 0.55;',
+    '  // 1) dehaze first: subtract the water-coloured veil estimated from the darkest pixels',
+    '  float d = clamp(u_dehaze * s, 0.0, 1.0);',
     '  vec3 veil = clamp(u_haze, vec3(0.0), vec3(0.55)) * d;',
     '  c = (c - veil) / max(vec3(1.0) - veil, vec3(0.25));',
     '  c = max(c, vec3(0.0));',
     '',
-    '  // 5) contrast around a midtone pivot (with a soft S-curve) and saturation',
+    '  // 2) per-channel restoration gains (red is absorbed first in water)',
+    '  c *= pow(max(u_gains, vec3(0.05)), vec3(s));',
+    '',
+    '  // 3) green cast removal (tint > 0 = magenta): strong only where green exceeds blue',
+    '  float t = u_tint * min(s, 1.25);',
+    '  float tp = max(t, 0.0);',
+    '  float gOverB = max(c.g - c.b, 0.0);',
+    '  float tintW = 0.10 + 0.90 * smoothstep(0.0, 0.07, gOverB);',
+    '  float gExcess = max(c.g - max(c.r, c.b), 0.0);',
+    '  c.g -= gExcess * 0.55 * tp;',
+    '  c.r *= 1.0 + 0.16 * t * tintW;',
+    '  c.b *= 1.0 + 0.06 * t * tintW;',
+    '  c.g *= 1.0 - 0.16 * t * tintW;',
+    '  c.b += gOverB * 0.45 * tp * tintW;',
+    '',
+    '  // 4) blue suppression / boost',
+    '  float bs = u_blueSuppress * min(s, 1.25);',
+    '  float bsp = max(bs, 0.0);',
+    '  float bExcess = max(c.b - max(c.r, c.g), 0.0);',
+    '  c.b -= bExcess * 0.40 * bsp;',
+    '  c.b *= 1.0 - 0.15 * bs;',
+    '  c.b *= 1.0 - 0.08 * min(bs, 0.0);',
+    '  c.r *= 1.0 + 0.05 * bsp;',
+    '',
+    '  // 5) red reconstruction from the green/blue balance: warm brown on dark rock/coral,',
+    '  //    neutral-cool misty blue in bright open water (never violet)',
+    '  float l = luma(c);',
+    '  float rb = max(u_redBoost * min(s, 1.35), 0.0);',
+    '  float gWarm = c.g - c.b;',
+    '  float warmW = smoothstep(-0.012, 0.028, gWarm) * (1.0 - smoothstep(0.32, 0.46, l));',
+    '  float coolRatio = 0.42 + 0.52 * smoothstep(0.38, 0.62, l);',
+    '  float targetR = c.g * mix(coolRatio, 1.45, warmW);',
+    '  c.r = mix(c.r, max(c.r, targetR), rb);',
+    '',
+    '  // 6) contrast around a midtone pivot (with a soft S-curve) and saturation',
     '  c = min(c, vec3(1.4));',
     '  c = (c - 0.42) * u_contrast + 0.42;',
     '  float k = 0.22 * max(clamp(u_contrast - 1.0, -0.5, 0.8), 0.0);',
@@ -198,7 +208,13 @@
     '  float l2 = luma(c);',
     '  c = mix(vec3(l2), c, u_saturation);',
     '',
-    '  // 6) highlight protection and soft clip',
+    '  // 7) magenta guard: bright cyan-blue open water keeps blue at or above red',
+    '  float wasWater = smoothstep(0.02, 0.10, orig.b - orig.r) * smoothstep(0.45, 0.70, l);',
+    '  float capR = max(c.g, c.b) * 0.97;',
+    '  c.r = mix(c.r, min(c.r, capR), wasWater);',
+    '  c.b = mix(c.b, max(c.b, c.r * 1.03), wasWater);',
+    '',
+    '  // 8) highlight protection and soft clip',
     '  c = softClip(max(c, vec3(0.0)));',
     '',
     '  vec3 outc = c;',
@@ -341,10 +357,11 @@
     var gR = Math.pow(Math.max(p.gains[0], 0.05), strength);
     var gG = Math.pow(Math.max(p.gains[1], 0.05), strength);
     var gB = Math.pow(Math.max(p.gains[2], 0.05), strength);
-    var rb = p.redBoost * Math.min(strength, 1.35);
+    var rb = Math.max(p.redBoost * Math.min(strength, 1.35), 0);
     var tTint = p.tint * Math.min(strength, 1.25);
+    var tp = Math.max(tTint, 0);
     var tBlue = p.blueSuppress * Math.min(strength, 1.25);
-    var d = clamp(p.dehaze * strength, 0, 1) * 0.55;
+    var d = clamp(p.dehaze * strength, 0, 1);
     var veilR = clamp(p.haze[0], 0, 0.55) * d;
     var veilG = clamp(p.haze[1], 0, 0.55) * d;
     var veilB = clamp(p.haze[2], 0, 0.55) * d;
@@ -354,8 +371,6 @@
     var contrast = p.contrast;
     var sat = p.saturation;
     var sK = 0.22 * Math.max(clamp(contrast - 1.0, -0.5, 0.8), 0);
-    var rbLift = rb * 0.36;
-    var rbMix = rb * 0.06;
     var tintPos = Math.max(tTint, 0);
     var bluePos = Math.max(tBlue, 0);
     var blueNeg = Math.min(tBlue, 0);
@@ -373,32 +388,36 @@
           data[i] = or * 255; data[i + 1] = og * 255; data[i + 2] = ob * 255;
           continue;
         }
-        var r = or, g = og, b = ob;
-        // 1) gains
+        // 1) dehaze first: subtract the water-coloured veil (black point)
+        var r = Math.max((or - veilR) * invR, 0);
+        var g = Math.max((og - veilG) * invG, 0);
+        var b = Math.max((ob - veilB) * invB, 0);
+        // 2) per-channel restoration gains
         r *= gR; g *= gG; b *= gB;
-        // 2) red recovery
-        var l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        var derivedR = (l * 1.0 + (g * 0.5 + b * 0.5) * 0.32) * (0.55 + 0.45 * rb);
-        var protect = 1 - smoothstep(0.70, 1.0, r);
-        var lift = Math.max(derivedR - r, 0) * rbLift * protect;
-        r += lift;
-        r = r + (Math.sqrt(Math.max(r, 0)) * 0.98 - r) * rbMix;
-        // 3) tint & blue suppression
+        // 3) green cast removal (tint > 0 = magenta), strong only where green exceeds blue
+        var gOverB = Math.max(g - b, 0);
+        var tintW = 0.10 + 0.90 * smoothstep(0.0, 0.07, gOverB);
         var gEx = Math.max(g - Math.max(r, b), 0);
         g -= gEx * 0.55 * tintPos;
-        r *= 1 + 0.16 * tTint;
-        b *= 1 + 0.06 * tTint;
-        g *= 1 - 0.16 * tTint;
+        r *= 1 + 0.16 * tTint * tintW;
+        b *= 1 + 0.06 * tTint * tintW;
+        g *= 1 - 0.16 * tTint * tintW;
+        b += gOverB * 0.45 * tintPos * tintW;
+        // 4) blue suppression / boost
         var bEx = Math.max(b - Math.max(r, g), 0);
         b -= bEx * 0.40 * bluePos;
         b *= 1 - 0.15 * tBlue;
         b *= 1 - 0.08 * blueNeg;
         r *= 1 + 0.05 * bluePos;
-        // 4) dehaze
-        r = Math.max((r - veilR) * invR, 0);
-        g = Math.max((g - veilG) * invG, 0);
-        b = Math.max((b - veilB) * invB, 0);
-        // 5) contrast + S-curve
+        // 5) red reconstruction from the green/blue balance: warm brown on dark rock/coral,
+        //    neutral-cool misty blue in bright open water (never violet)
+        var l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        var gWarm = g - b;
+        var warmW = smoothstep(-0.012, 0.028, gWarm) * (1 - smoothstep(0.32, 0.46, l));
+        var coolRatio = 0.42 + 0.52 * smoothstep(0.38, 0.62, l);
+        var targetR = g * (coolRatio * (1 - warmW) + 1.45 * warmW);
+        r = r + (Math.max(r, targetR) - r) * rb;
+        // 6) contrast + S-curve
         r = Math.min(r, 1.4); g = Math.min(g, 1.4); b = Math.min(b, 1.4);
         r = (r - 0.42) * contrast + 0.42;
         g = (g - 0.42) * contrast + 0.42;
@@ -415,7 +434,13 @@
         r = l2 + (r - l2) * sat;
         g = l2 + (g - l2) * sat;
         b = l2 + (b - l2) * sat;
-        // soft clip
+        // 7) magenta guard: bright cyan-blue open water keeps blue at or above red
+        var origL = 0.2126 * or + 0.7152 * og + 0.0722 * ob;
+        var wasWater = smoothstep(0.02, 0.10, ob - or) * smoothstep(0.45, 0.70, l);
+        var capR = Math.max(g, b) * 0.97;
+        r = r + (Math.min(r, capR) - r) * wasWater;
+        b = b + (Math.max(b, r * 1.03) - b) * wasWater;
+        // 8) soft clip
         r = softClipJS(Math.max(r, 0));
         g = softClipJS(Math.max(g, 0));
         b = softClipJS(Math.max(b, 0));
@@ -519,22 +544,30 @@
     var greenCast = meanG - meanB;                                // + means green dominates
     var blueCast = meanB - meanR;
     var range = Math.max(0.05, l95 - l5);
+    var darkLum = percentileFromHist(hL, n, 0.04);
 
-    var target = Math.max(g95, b95);
-    var gainR = clamp((target * 0.88) / Math.max(r95, 0.06), 1.0, 2.8);
-    var gainG = clamp((target * 0.86) / Math.max(g95, 0.06), 0.85, 1.12);
-    var gainB = clamp((target * 0.86) / Math.max(b95, 0.06), 0.82, 1.05);
+    // v5: veil removal first, then per-channel gains derived from the de-veiled 95th percentiles
+    // (matches how Dive+ levels the water out: bright cyan water goes neutral-cool, never violet).
+    var strength = clamp(0.65 + redDeficit * 1.30, 0.5, 1.0);
+    var dehaze = clamp(0.30 + redDeficit * 1.15, 0.20, 0.72);
+    var dEst = clamp(dehaze * strength, 0, 1);
+    var veilR = haze[0] * dEst, veilG = haze[1] * dEst, veilB = haze[2] * dEst;
+    var r95p = Math.max((r95 - veilR) / Math.max(1 - veilR, 0.25), 0.03);
+    var g95p = Math.max((g95 - veilG) / Math.max(1 - veilG, 0.25), 0.03);
+    var b95p = Math.max((b95 - veilB) / Math.max(1 - veilB, 0.25), 0.03);
+    var top = Math.max(g95p, b95p);
+    var gainR = clamp((top * 0.90) / r95p, 1.0, 1.5);
+    var gainG = clamp((top * 0.96) / g95p, 0.82, 1.25);
+    var gainB = clamp((top * 1.00) / b95p, 0.85, 1.15);
 
-    var strength = clamp(0.50 + redDeficit * 0.95, 0.4, 1.0);
-    var redBoost = clamp(redDeficit * 1.0 + 0.05, 0.12, 0.62);
+    // redBoost now drives the missing-red reconstruction from green/blue balance
+    var redBoost = clamp(0.10 + redDeficit * 2.0, 0.15, 1.0);
     var tint = greenCast > 0
       ? clamp(0.18 + greenCast * 2.6, 0.05, 0.80)
-      : clamp(0.10 + greenCast * 1.0, 0.02, 0.30);
-    var blueSuppress = clamp(blueCast * 0.9 - 0.02, 0.0, 0.55);
-    var contrast = clamp(1.03 + (1 - range) * 0.32, 1.0, 1.22);
-    var saturation = clamp(1.06 + redDeficit * 0.45, 1.03, 1.26);
-    var darkLum = percentileFromHist(hL, n, 0.04);
-    var dehaze = clamp((darkLum - 0.03) * 1.1 + 0.05, 0.08, 0.4);
+      : clamp(0.08 + greenCast * 1.0, 0.02, 0.25);
+    var blueSuppress = clamp(blueCast * 0.25 - 0.05, 0.0, 0.35);
+    var contrast = clamp(1.0 + (1 - range) * 0.06, 1.0, 1.05);
+    var saturation = clamp(0.84 + redDeficit * 0.10, 0.85, 1.0);
 
     return {
       params: {
