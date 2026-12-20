@@ -73,6 +73,7 @@
     imgURL: null,
     videoURL: null,
     videoEl: null,
+    videoEngine: null,        // 'element' | 'webcodecs' (v6: direct MP4Box + VideoDecoder for iOS .MOV)
     preset: 'auto',
     basePreset: 'auto',
     isCustom: false,
@@ -459,7 +460,7 @@
 
   function drawCPU(override) {
     if (!ctx2d) return;
-    var src = state.mediaType === 'video' ? state.videoEl : state.imgSource;
+    var src = state.mediaType === 'video' ? (state.videoEl && (state.videoEl.frameSource || state.videoEl)) : state.imgSource;
     if (!src) return;
     var w = canvas.width, h = canvas.height;
     ctx2d.setTransform(1, 0, 0, 1, 0, 0);
@@ -590,7 +591,9 @@
         return analyzeFrame(state.imgSource, state.sourceW, state.sourceH);
       }
       if (state.mediaType === 'video' && state.videoEl && state.videoEl.readyState >= 2) {
-        return analyzeFrame(state.videoEl, state.videoEl.videoWidth || state.sourceW, state.videoEl.videoHeight || state.sourceH);
+        var vsrc = state.videoEl.frameSource || state.videoEl;
+        if (!vsrc) return null;
+        return analyzeFrame(vsrc, state.videoEl.videoWidth || state.sourceW, state.videoEl.videoHeight || state.sourceH);
       }
     } catch (e) { console.warn('DiveColor analyze failed', e); }
     return null;
@@ -748,15 +751,20 @@
     if (state.metaZeroTimer) { clearTimeout(state.metaZeroTimer); state.metaZeroTimer = 0; }
   }
 
+  var wcLoadSeq = 0; // v6: cancels a still-pending WebCodecs fallback decode when new media is picked
+
   function disposeMedia() {
     clearMetaTimers();
+    wcLoadSeq++;
     if (state.videoEl) {
       var oldV = state.videoEl;
       state.videoEl = null;
+      if (typeof oldV.dispose === 'function') { try { oldV.dispose(); } catch (e0) {} }
       try { oldV.pause(); } catch (e) {}
       try { oldV.removeAttribute('src'); oldV.load(); } catch (e2) {}
       try { if (oldV.parentNode) oldV.parentNode.removeChild(oldV); } catch (e3) {}
     }
+    state.videoEngine = null;
     state.videoWarming = false;
     state.videoPlayRequested = false;
     if (state.videoURL) { try { URL.revokeObjectURL(state.videoURL); } catch (e3) {} state.videoURL = null; }
@@ -874,6 +882,14 @@
   }
 
   function loadVideoFile(file) {
+    // v6: ?wc=1 (or window.__DIVECOLOR_FORCE_WC) skips the <video> fast path and decodes with
+    // the self-hosted MP4Box + WebCodecs decoder directly (tests / debugging).
+    var forceWC = false;
+    try { forceWC = /(?:\?|&)wc=1(?:&|$)/.test(location.search) || window.__DIVECOLOR_FORCE_WC === true; } catch (eF) {}
+    if (forceWC && window.DiveColorWC && window.DiveColorWC.supported() && file && file.size > 0) {
+      loadVideoFileWebCodecs(file, '');
+      return;
+    }
     var url;
     try { url = URL.createObjectURL(file); } catch (e) { showMediaError('영상을 열지 못했어요.'); return; }
     disposeMedia();
@@ -991,6 +1007,29 @@
       return true;
     }
 
+    function fallbackGiveUpMsg() {
+      return '영상을 불러오지 못했어요 (' + fileTypeLabel + ', ' + diag() + '). 아이폰 사진 앱에서 영상을 살짝 잘라 저장하거나 다른 영상으로 시도해 주세요.';
+    }
+
+    // Fallback 1b (v6): hand the file to the self-hosted MP4Box + WebCodecs decoder.
+    // iOS Safari's <video> can reject or stall blob: URLs for QuickTime .MOV forever.
+    function runWebCodecsFallback(failMsg) {
+      if (metaDone || state.videoEl !== v) return false;
+      if (!window.DiveColorWC || !window.DiveColorWC.supported()) return false;
+      if (!(file && fileSize > 0)) return false;
+      metaDone = true;
+      clearWarmTimer();
+      clearMetaTimers();
+      state.videoWarming = false;
+      try { v.pause(); } catch (e0) {}
+      try { v.removeAttribute('src'); v.load(); } catch (e1) {}
+      try { if (v.parentNode) v.parentNode.removeChild(v); } catch (e2) {}
+      state.videoEl = null;
+      if (state.videoURL) { try { URL.revokeObjectURL(state.videoURL); } catch (e3) {} state.videoURL = null; }
+      loadVideoFileWebCodecs(file, isQuickTime ? '아이폰 영상(.MOV)을 직접 디코딩해 불러오는 중…' : '영상을 직접 디코딩해 불러오는 중…', failMsg || '');
+      return true;
+    }
+
     function onMeta() {
       if (metaDone || state.videoEl !== v) return;
       // iOS can fire loadedmetadata before the dimensions are decoded (videoWidth === 0).
@@ -1009,6 +1048,7 @@
       clearWarmTimer();
       clearMetaTimers();
       state.mediaType = 'video';
+      state.videoEngine = 'element';
       state.mediaName = file && file.name ? file.name : '영상';
       state.sourceW = v.videoWidth;
       state.sourceH = v.videoHeight;
@@ -1099,6 +1139,7 @@
 
       updateExportUI();
       clearMediaError();
+      setExportHint('', ''); // v6: also clear the loading text mirrored on the top banner
     }
 
     v.addEventListener('loadedmetadata', onMeta);
@@ -1108,10 +1149,13 @@
     v.addEventListener('durationchange', onMeta);
     v.addEventListener('error', function () {
       if (metaDone || state.videoEl !== v) return;
+      // v6: QuickTime .MOV → decode directly with WebCodecs first (the <video> blob: path is unreliable on iOS).
+      if (isQuickTime && runWebCodecsFallback(fallbackGiveUpMsg())) return;
       // The initial blob: errored (or a fallback errored) → try the next fallback before giving up.
       if (runArrayBufferFallback()) return;
       if (runDataUrlFallback()) return;
-      failMeta('영상을 불러오지 못했어요 (' + fileTypeLabel + ', ' + diag() + '). 다른 영상으로 시도해 주세요.');
+      if (runWebCodecsFallback(fallbackGiveUpMsg())) return;
+      failMeta(fallbackGiveUpMsg());
     });
     v.addEventListener('play', function () {
       if (state.videoEl !== v) return;
@@ -1129,12 +1173,7 @@
     });
     v.addEventListener('ended', function () {
       if (state.videoEl !== v) return;
-      state.videoPlayRequested = false;
-      setPlayIcon(false);
-      if (state.exporting && state.recorder) {
-        setExportBadge('마무리 중…');
-        try { if (state.recorder.state !== 'inactive') state.recorder.stop(); } catch (e) {}
-      }
+      handleVideoEnded();
     });
     v.addEventListener('timeupdate', function () {
       if (state.videoEl !== v) return;
@@ -1146,14 +1185,22 @@
     state.videoWarming = true;
     try { v.load(); } catch (e) {}
 
-    // Fallback 1 timer: video/quicktime stalls early (2.5s); other video types keep 3.5s.
-    // Re-read the File into a Blob with type forced to video/mp4 and retry.
-    if (file && fileSize > 0 && fileSize <= 150 * 1024 * 1024 && typeof file.arrayBuffer === 'function') {
+    // Fallback 1 timer: video/quicktime stalls early (3s) → WebCodecs direct decode (v6),
+    // or the older arrayBuffer→video/mp4 Blob retry when WebCodecs is unavailable.
+    // Other video types keep 3.5s before the arrayBuffer retry.
+    if (isQuickTime) {
+      state.metaFallbackTimer = setTimeout(function () {
+        state.metaFallbackTimer = 0;
+        if (metaDone || state.videoEl !== v) return;
+        if (runWebCodecsFallback(fallbackGiveUpMsg())) return;
+        runArrayBufferFallback();
+      }, 3000);
+    } else if (file && fileSize > 0 && fileSize <= 150 * 1024 * 1024 && typeof file.arrayBuffer === 'function') {
       state.metaFallbackTimer = setTimeout(function () {
         state.metaFallbackTimer = 0;
         if (metaDone || state.videoEl !== v) return;
         runArrayBufferFallback();
-      }, isQuickTime ? 2500 : 3500);
+      }, 3500);
     }
 
     // Fallback 2 timer: 6.5s — FileReader data: URL for files up to 30MB.
@@ -1165,11 +1212,12 @@
       }, 6500);
     }
 
-    // 15s: never hang forever on '영상을 불러오는 중…' — report a clear error instead.
+    // 15s: never hang forever on '영상을 불러오는 중…' — try WebCodecs direct decode, then report a clear error.
     state.metaGiveUpTimer = setTimeout(function () {
       state.metaGiveUpTimer = 0;
       if (metaDone || state.videoEl !== v) return;
-      failMeta('영상을 불러오지 못했어요 (' + fileTypeLabel + ', ' + diag() + '). 아이폰 사진 앱에서 영상을 살짝 잘라 저장하거나 다른 영상으로 시도해 주세요.');
+      if (runWebCodecsFallback(fallbackGiveUpMsg())) return;
+      failMeta(fallbackGiveUpMsg());
     }, 15000);
 
     try {
@@ -1178,10 +1226,120 @@
     } catch (e) {}
   }
 
+  function handleVideoEnded() {
+    state.videoPlayRequested = false;
+    setPlayIcon(false);
+    if (state.exporting && state.recorder) {
+      setExportBadge('마무리 중…');
+      try { if (state.recorder.state !== 'inactive') state.recorder.stop(); } catch (e) {}
+    }
+  }
+
+  /* ------------------------------------------- WebCodecs direct .MOV decode
+   * v6: iOS Safari's <video> cannot reliably open blob: QuickTime .MOV files.
+   * When the <video> fast path stalls (3s) or errors, app.js hands the File to
+   * window.DiveColorWC (vendor/mp4box.all.min.js + VideoDecoder). The returned
+   * WCVideo mimics the HTMLVideoElement subset used below and draws decoded
+   * frames to its own 2D canvas (frameSource). */
+  function loadVideoFileWebCodecs(file, loadingText, failMsg) {
+    disposeMedia();
+    showMediaUI(false);
+    updateExportUI();
+    setExportHint(loadingText || '영상을 불러오는 중…', '');
+    var name = (file && file.name) ? file.name : '영상';
+    var loadId = ++wcLoadSeq;
+    var WC = window.DiveColorWC;
+    if (!WC || !WC.supported()) {
+      showMediaError('이 브라우저에서는 아이폰 MOV 영상을 직접 디코딩할 수 없어요. iOS 16.4 이상 Safari에서 열어 주세요.');
+      return;
+    }
+    WC.create(file, function (msg) {
+      if (loadId !== wcLoadSeq || state.exporting) return;
+      setExportHint(msg, '');
+    }).then(function (wc) {
+      if (loadId !== wcLoadSeq || state.exporting) { try { wc.dispose(); } catch (e0) {} return; }
+      wc.mediaName = name;
+      state.videoEl = wc;
+      state.videoEngine = 'webcodecs';
+      activateWebCodecsVideo(wc, name);
+    }).catch(function (err) {
+      if (loadId !== wcLoadSeq) return;
+      if (state.videoEl && typeof state.videoEl.dispose === 'function') { try { state.videoEl.dispose(); } catch (e1) {} }
+      state.videoEl = null;
+      state.videoEngine = null;
+      state.mediaType = null;
+      state.mediaName = '';
+      showMediaUI(false);
+      updateExportUI();
+      var msg;
+      if (err && err.unsupported) {
+        msg = '이 영상의 코덱(' + (err.codec || 'HEVC·H.265 등') + ')은 이 브라우저에서 직접 디코딩을 지원하지 않아요. 아이폰 사파리(iOS 16.4 이상)에서 다시 시도해 주세요.';
+      } else {
+        var label = (file && (file.type || file.name)) || '알 수 없는 형식';
+        msg = failMsg || ('영상을 불러오지 못했어요 (' + label + '). 다른 영상으로 시도해 주세요.');
+      }
+      showMediaError(msg);
+    });
+  }
+
+  function activateWebCodecsVideo(wc, name) {
+    state.mediaType = 'video';
+    state.mediaName = name || '영상';
+    state.sourceW = wc.videoWidth;
+    state.sourceH = wc.videoHeight;
+    var pv = computePreviewSize(state.sourceW, state.sourceH);
+    state.previewW = pv.w; state.previewH = pv.h;
+    canvas.width = pv.w; canvas.height = pv.h;
+    state.split = 0.5;
+    state.splitMode = true;
+    state.holdOriginal = false;
+    state.lastVideoTime = -1;
+    state.needsRedraw = true;
+    state.videoWarming = false;
+    state.videoPlayRequested = false;
+    showMediaUI(true);
+    updateWatermarkPreview();
+    updateVideoTimeUI();
+    $('longNote').hidden = !(isFinite(wc.duration) && wc.duration > 60);
+    setPlayIcon(false);
+
+    wc.addEventListener('play', function () { if (state.videoEl === wc) setPlayIcon(true); });
+    wc.addEventListener('pause', function () { if (state.videoEl === wc) setPlayIcon(false); });
+    wc.addEventListener('seeked', function () {
+      if (state.videoEl !== wc) return;
+      state.needsRedraw = true;
+      if (!state.exporting) updateVideoTimeUI();
+    });
+    wc.addEventListener('timeupdate', function () {
+      if (state.videoEl !== wc) return;
+      if (!state.exporting) updateVideoTimeUI();
+    });
+    wc.addEventListener('ended', function () {
+      if (state.videoEl !== wc) return;
+      handleVideoEnded();
+    });
+
+    try {
+      if (rendererKind === 'webgl') updateVideoTexture(wc);
+      if (rendererKind === 'canvas2d') renderInternal(false);
+      applyPreset('auto');
+      state.needsRedraw = true;
+    } catch (e) {
+      applyPreset('deep');
+    }
+    updateExportUI();
+    clearMediaError();
+    setExportHint('', '');
+    updateVideoTimeUI();
+    setBanner('영상을 불러왔어요 · 아이폰 영상(.MOV)을 직접 디코딩해 보정해요', 'is-ok');
+  }
+
   function updateVideoTexture(v) {
     if (rendererKind !== 'webgl') return;
     if (!v || v.readyState < 2) return;
-    try { uploadTexture(v); } catch (e) { /* transient frame error */ }
+    var src = v.frameSource || v;
+    if (!src) return;
+    try { uploadTexture(src); } catch (e) { /* transient frame error */ }
   }
 
   function setPlayIcon(playing) {
@@ -1217,11 +1375,39 @@
 
   function showMediaError(msg) { setExportHint(msg, 'is-error'); }
   function clearMediaError() { if ($('exportHint').classList.contains('is-error')) setExportHint('', ''); }
+
+  /* v6: prominent status/error banner directly under the stage action buttons,
+   * so loading progress and errors are visible without scrolling to the export card. */
+  var bannerTimer = 0;
+  function setBanner(text, cls) {
+    var el = $('topBanner');
+    if (!el) return;
+    if (bannerTimer) { clearTimeout(bannerTimer); bannerTimer = 0; }
+    var txt = $('topBannerText');
+    if (txt) txt.textContent = text || '';
+    el.classList.remove('is-error', 'is-ok');
+    if (cls) el.classList.add(cls);
+    el.hidden = !text;
+    if (!text) return;
+    if (cls === 'is-error' || cls === 'is-ok') el.setAttribute('role', 'alert');
+    else el.setAttribute('role', 'status');
+    try {
+      var r = el.getBoundingClientRect();
+      if (r.top < 0 || r.bottom > (window.innerHeight || 0)) {
+        if (el.scrollIntoView) el.scrollIntoView({ block: 'nearest' });
+      }
+    } catch (e) {}
+    if (cls === 'is-ok') {
+      bannerTimer = setTimeout(function () { bannerTimer = 0; el.hidden = true; }, 4500);
+    }
+  }
+
   function setExportHint(text, cls) {
     var el = $('exportHint');
     el.textContent = text;
     el.classList.remove('is-ok', 'is-error');
     if (cls) el.classList.add(cls);
+    setBanner(text, cls);
   }
 
   /* -------------------------------------------------- demo sample scene */
@@ -2028,7 +2214,7 @@
     var ew = state.exportW, eh = state.exportH;
     cleanupAfterVideoExport();
     if (cancelled) { setStatus($('videoStatus'), '내보내기를 취소했어요.', ''); return; }
-    if (err) { setStatus($('videoStatus'), '영상 내보내기에 실패했어요: ' + err, 'is-error'); return; }
+    if (err) { setStatus($('videoStatus'), '영상 내보내기에 실패했어요: ' + err, 'is-error'); setBanner('영상 내보내기에 실패했어요: ' + err, 'is-error'); return; }
     var blobType = mime.split(';')[0] || 'video/webm';
     var blob = new Blob(chunksLocal, { type: blobType });
     if (!blob.size) {
@@ -2053,6 +2239,7 @@
       state.recorder = null;
       cleanupAfterVideoExport();
       setStatus($('videoStatus'), state.exportError, 'is-error');
+      setBanner(state.exportError, 'is-error');
     }
   }
 
@@ -2076,6 +2263,7 @@
     if (!v) return;
 
     setStatus($('videoStatus'), '');
+    setBanner('', '');
     state.exportResult = null;
     $('videoResult').hidden = true;
 
@@ -2128,7 +2316,13 @@
     state.exportStream = stream;
 
     var audioAttached = false;
-    try { audioAttached = await attachAudioToStream(v, stream); } catch (e3) { audioAttached = false; }
+    if (v && v.isWebCodecs) {
+      // WebCodecs frames come from a VideoDecoder, not a media element: WebAudio has no element to tap.
+      // (Preview and export stay silent on this fallback path.)
+      audioAttached = false;
+    } else {
+      try { audioAttached = await attachAudioToStream(v, stream); } catch (e3) { audioAttached = false; }
+    }
     state.audioAttached = audioAttached;
 
     var bitrate = Math.round(clamp(ew * eh * 30 * 0.09, 2500000, 14000000));
@@ -2456,7 +2650,12 @@
           } : null,
           videoTime: state.videoEl ? state.videoEl.currentTime : null,
           videoDuration: state.videoEl ? state.videoEl.duration : null,
-          videoPaused: state.videoEl ? state.videoEl.paused : null
+          videoPaused: state.videoEl ? state.videoEl.paused : null,
+          videoEngine: state.videoEngine,
+          videoCodec: state.videoEl && state.videoEl.codec ? state.videoEl.codec : '',
+          videoFrames: state.videoEl && typeof state.videoEl.framesDrawn === 'number' ? state.videoEl.framesDrawn : null,
+          videoFramePts: state.videoEl && typeof state.videoEl.lastFramePts === 'number' ? state.videoEl.lastFramePts : null,
+          videoDbg: state.videoEl && typeof state.videoEl.chunksFed === 'number' ? { fed: state.videoEl.chunksFed, out: state.videoEl.framesOut, q: state.videoEl._stream ? state.videoEl._stream.length : -1, next: state.videoEl._nextIndex, total: state.videoEl._samples ? state.videoEl._samples.length : -1, decState: state.videoEl._decoder ? state.videoEl._decoder.state : null, feedErr: state.videoEl._feedErr || '', t: state.videoEl._t } : null
         };
       },
       averages: canvasAverages,
@@ -2482,11 +2681,15 @@
     requestAnimationFrame(loop);
 
     if ('serviceWorker' in navigator) {
-      window.addEventListener('load', function () {
-        navigator.serviceWorker.register('./sw.js', { scope: './' }).catch(function (e) {
-          console.warn('DiveColor: service worker registration failed', e);
-        });
-      });
+      // v6: an active Service Worker fetch handler can break iOS Safari's blob: media loading
+      // (AVFoundation). Remove every previously registered worker and never register again.
+      try {
+        navigator.serviceWorker.getRegistrations().then(function (regs) {
+          for (var i = 0; i < regs.length; i++) {
+            try { regs[i].unregister(); } catch (e1) {}
+          }
+        }).catch(function () {});
+      } catch (e) {}
     }
   }
 

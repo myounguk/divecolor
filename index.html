@@ -80,6 +80,10 @@
           <button type="button" class="btn btn-ghost" id="btnSample">✨ 샘플 사진으로 체험하기</button>
         </div>
 
+        <div class="top-banner" id="topBanner" role="status" aria-live="polite" hidden>
+          <span class="top-banner-text" id="topBannerText"></span>
+        </div>
+
         <div class="compare-bar" id="compareBar" hidden>
           <div class="seg-group" role="group" aria-label="비교 모드">
             <button type="button" class="seg is-active" id="btnSplit" aria-pressed="true">분할 비교</button>
@@ -180,10 +184,12 @@
 
     <footer class="app-footer">
       <p>사진과 영상은 이 기기 안에서만 처리돼요. 서버로 전송하지 않아요.</p>
-      <p>DiveColor · SCUBA HOLIC 제주 — 무료 · 워터마크 없음 · 오프라인 사용 가능</p>
+      <p>DiveColor · SCUBA HOLIC 제주 — 무료 · 워터마크 없음 · 기기 안에서만 처리</p>
     </footer>
   </div>
 
+  <script src="vendor/mp4box.all.min.js" defer></script>
+  <script src="webcodecs-video.js" defer></script>
   <script src="app.js" defer></script>
 </body>
 </html>

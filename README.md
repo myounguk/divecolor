@@ -1,7 +1,7 @@
 # DiveColor · SCUBA HOLIC 수중 색 보정
 
 수중 사진과 영상의 푸르스름·초록빛 물을 걷어내고 자연스러운 색을 되살리는 **무료 웹앱**입니다.
-설치 없이 아이폰 Safari·안드로이드 Chrome·PC 브라우저에서 바로 쓰고, 홈 화면에 추가하면 오프라인(PWA)으로도 열립니다.
+설치 없이 아이폰 Safari·안드로이드 Chrome·PC 브라우저에서 바로 쓰고, 홈 화면에 추가하면 앱처럼 열립니다.
 
 - 🌐 **바로 쓰기**: https://myounguk.github.io/divecolor/
 - 💸 **무료 · 워터마크 없음** (원하면 `SCUBA HOLIC` 워터마크를 켤 수 있음)
@@ -20,6 +20,8 @@
 | 워터마크 | 기본 없음. `SCUBA HOLIC` 또는 원하는 문구(최대 20자)를 오른쪽 아래에 표시 |
 | 사진 내보내기 | 원본 해상도 그대로(최대 4096px) JPG 저장 + 사진첩 저장/공유(`navigator.share`) |
 | 영상 내보내기 | 처음부터 끝까지 재생하며 `canvas.captureStream` + `MediaRecorder`로 녹화. 진행률·취소·저장·공유. 사파리는 MP4 우선, 그 외는 WebM |
+| 아이폰 .MOV 바로 열기 (v6) | iOS Safari에서 `<video src="blob:…">`가 막히거나 멈추는 `video/quicktime`(.MOV) 파일을, 저장소에 내장한 MP4Box.js로 디먹싱하고 브라우저 **WebCodecs(`VideoDecoder`)** 로 직접 디코딩해 바로 보정·재생·내보내기 |
+| 상단 상태·오류 배너 (v6) | 영상 로딩 진행·변환·오류 메시지를 미리보기 카드 안, 버튼 바로 아래에 크게 표시 (스크롤 없이 바로 보임) |
 | 샘플 체험 | 수중 산호·다이버 테스트 장면이 내장돼 있어 파일 없이 바로 체험 가능 |
 
 ### 보정 수식 요약 (셰이더 · v5)
@@ -38,8 +40,10 @@
 index.html          화면 구조 (외부 라이브러리 없음)
 style.css           딥씨 다크 테마 스타일
 app.js              WebGL 셰이더 · Canvas2D 대체 · 분석 · UI · 내보내기
+webcodecs-video.js  MP4Box.js + WebCodecs(VideoDecoder) 직접 디코딩 어댑터 (v6)
+vendor/mp4box.all.min.js  GPAC MP4Box.js 0.5.4 (자체 호스팅, BSD-3, LICENSE-mp4box.txt)
 manifest.json       PWA 매니페스트
-sw.js               서비스 워커 — HTML/JS/CSS 는 network-first, 아이콘은 cache-first (cache: divecolor-v5)
+sw.js               서비스 워커 v6 — fetch 가로채기 없음, 캐시·자기 등록 정리만 (divecolor-v6)
 icon-192.png        192px 아이콘
 icon-512.png        512px 아이콘 (maskable 겸용)
 apple-touch-icon.png 180px 홈 화면 아이콘
@@ -51,14 +55,16 @@ apple-touch-icon.png 180px 홈 화면 아이콘
 - **영상**: 불러오면 자동 분석 후 재생 버튼으로 미리 확인 → `영상 보정 내보내기`. 내보내는 동안에는 실제 재생 시간만큼 걸립니다.
   - 60초가 넘는 영상은 모바일 Safari에서 불안정할 수 있어, 화면에 안내 문구가 뜹니다. 짧게 나누어 내보내는 편이 안전합니다.
 - **초록 물 프리셋**: 제주·탁한 물처럼 초록빛이 강한 사진에서 마젠타를 더해 초록을 걷어냅니다. v5부터는 초록이 파랑보다 우세한 픽셀에만 틴트가 강하게 걸려 푸른 사진에 써도 보라로 기울지 않습니다.
-- **홈 화면에 추가**(아이폰 Safari): 공유 → 홈 화면에 추가. 한 번 열어 두면 오프라인에서도 열립니다.
+- **홈 화면에 추가**(아이폰 Safari): 공유 → 홈 화면에 추가. 앱처럼 전체 화면으로 열립니다. (v6부터는 iOS의 `blob:` 미디어 로딩을 막지 않도록 오프라인용 서비스 워커를 쓰지 않습니다.)
 
 ## 개발 메모
 
-- 외부 런타임 의존성 0 — 모든 코드가 이 저장소 안에 있습니다.
-- 서비스 워커는 HTML·JS·CSS를 **network-first**로 받아와 업데이트가 바로 반영되고, 오프라인일 때만 캐시를 씁니다. 아이콘만 cache-first입니다. 정적 파일을 크게 바꾸면 `sw.js`의 `CACHE_NAME`을 올려 주세요(`divecolor-v5` → `v6`).
-- **아이폰 Safari 영상 대응**: 미리보기용 `<video>`는 `display:none`이 아닌 작은 고정 레이어(16×16, `opacity:0.02`, `z-index:0`, 왼쪽 위 모서리)로 DOM(`body`)에 붙여 둡니다. 연결되지 않았거나 화면 밖으로 밀린(`z-index:-1`)·거의 안 보이는(`opacity:0.001`) `<video>`는 iOS 17/18 WebKit의 절전/가시성 휴리스틱이 로딩·디코딩을 멈출 수 있어, 화면에 실제로 보이는 상태를 유지합니다. `muted`·`playsinline`·`webkit-playsinline`은 `src` 지정 전에 설정하고, `v.src`·`v.load()` 직후 파일 선택 제스처 안에서 바로 소리 없는 `play()`를 호출해 iOS가 `blob:`을 실제로 읽도록 밉니다(이 재생은 버튼을 ⏸로 바꾸지 않음). 메타데이터는 `loadedmetadata`·`loadeddata`·`canplay`·`resize`·`durationchange`에서 받고, `videoWidth`가 아직 0이면 최대 2초 더 기다립니다. 워밍업이 끝나면 자동으로 일시정지·0초로 되돌리고 자동 분석을 실행합니다.
-  - **단계별 대체 로딩**: ① 처음에는 파일 선택기가 준 파일의 `blob:` URL로 바로 시도합니다. ② `video/quicktime`(`.MOV`)이면 **2.5초**(다른 형식은 3.5초) 안에 메타데이터가 안 오거나 `error`가 나면, 파일을 `arrayBuffer()`로 다시 읽어 MIME을 **`video/mp4`로 강제한** 새 `Blob`으로 다시 시도합니다(WebKit이 `video/quicktime` `blob:`을 잘 못 읽는 문제 우회). ③ **6.5초**까지 안 되고 파일이 **30MB 이하**면 `FileReader.readAsDataURL()`의 `data:` URL로 한 번 더 시도하며, `data:video/quicktime;` 접두사를 `data:video/mp4;`로 바꿔 넣습니다(`blob:` 로더를 완전히 건너뜀). ④ 대체 로딩 중에는 안내를 `영상을 변환해 불러오는 중…`으로 바꾸고, **15초**가 지나도 안 되면 `영상을 불러오지 못했어요 (형식, rs=readyState, ns=networkState, N.NMB)` 오류를 보여 주고 대기를 끝냅니다.
+- 외부 런타임 의존성 0 — 모든 코드가 이 저장소 안에 있습니다. MP4Box.js(`vendor/mp4box.all.min.js`, 0.5.4)도 저장소에 넣어 런타임에는 외부 CDN을 부르지 않습니다.
+- **서비스 워커 v6** — iOS Safari에서는 활성 서비스 워커의 `fetch` 핸들러가 `blob:` 미디어 로딩(WebKit/AVFoundation)을 방해할 수 있어, v6부터는 `fetch` 이벤트 리스너를 아예 두지 않습니다. 앱은 이전에 등록된 서비스 워커를 모두 해제(`getRegistrations → unregister`)하고 다시 등록하지 않으며, `sw.js`는 활성화될 때 오래된 캐시를 지우고 스스로 등록 해제합니다(`CACHE_NAME = divecolor-v6`). 오프라인 동작이 필요해지면 별도 전략이 필요합니다.
+- **아이폰 Safari 영상 대응 (v6)**: 미리보기용 `<video>`는 `display:none`이 아닌 작은 고정 레이어(16×16, `opacity:0.02`, `z-index:0`, 왼쪽 위 모서리)로 DOM(`body`)에 붙여 둡니다. 연결되지 않았거나 화면 밖으로 밀린(`z-index:-1`)·거의 안 보이는(`opacity:0.001`) `<video>`는 iOS 17/18 WebKit의 절전/가시성 휴리스틱이 로딩·디코딩을 멈출 수 있어, 화면에 실제로 보이는 상태를 유지합니다. `muted`·`playsinline`·`webkit-playsinline`은 `src` 지정 전에 설정하고, `v.src`·`v.load()` 직후 파일 선택 제스처 안에서 바로 소리 없는 `play()`를 호출해 iOS가 `blob:`을 실제로 읽도록 밉니다(이 재생은 버튼을 ⏸로 바꾸지 않음). 메타데이터는 `loadedmetadata`·`loadeddata`·`canplay`·`resize`·`durationchange`에서 받고, `videoWidth`가 아직 0이면 최대 2초 더 기다립니다. 워밍업이 끝나면 자동으로 일시정지·0초로 되돌리고 자동 분석을 실행합니다.
+  - **단계별 대체 로딩**: ① 처음에는 파일 선택기가 준 파일의 `blob:` URL로 바로 시도합니다. ② `video/quicktime`(`.MOV`)이면 **3초** 안에 메타데이터가 안 오거나 `error`가 나면 곧바로 **MP4Box.js + WebCodecs 직접 디코딩**(`webcodecs-video.js`)으로 넘어갑니다. WebCodecs를 쓸 수 없는 브라우저에서는 예전처럼 `arrayBuffer()`로 다시 읽어 MIME을 `video/mp4`로 강제한 Blob으로 재시도합니다(다른 형식은 3.5초). ③ 그래도 안 되고 30MB 이하이면 `FileReader.readAsDataURL()`의 `data:` URL(`data:video/mp4;`)로 한 번 더 시도합니다. ④ WebCodecs 폴백 중에는 상단 배너에 `아이폰 영상(.MOV)을 직접 디코딩해 불러오는 중…`이 표시되고, **15초**가 지나도 안 되면 `영상을 불러오지 못했어요 (형식, rs=readyState, ns=networkState, N.NMB)` 오류를 배너에 보여 주고 대기를 끝냅니다.
+  - **WebCodecs 직접 디코딩(`webcodecs-video.js`)**: `file.arrayBuffer()` → MP4Box.js로 트랙·샘플 추출 → `codec`(`avc1…`/`hvc1…`/`hev1…`)·`avcC`/`hvcC` 설명 바이트·회전 행렬(tkhd matrix) 확인 → `VideoDecoder.isConfigSupported()` → `VideoDecoder`로 키프레임 단위 시크·실시간 재생 디코딩. 디코딩한 `VideoFrame`은 즉시 재사용 2D 캔버스에 그려 `frameSource`로 노출하므로 WebGL `texImage2D`, Canvas2D `drawImage`, 프레임 분석, 프리셋·슬라이더, 재생/일시정지/시크바, 영상 내보내기(`captureStream`+`MediaRecorder`)가 기존 경로 그대로 동작합니다. `VideoFrame.close()`를 바로 호출해 iOS 메모리 누수를 막습니다. 지원하지 않는 코덱(예: 데스크톱 Chromium의 HEVC)은 상단 배너에 `이 영상의 코덱(…)은 이 브라우저에서 직접 디코딩을 지원하지 않아요`라고 안내합니다.
+  - **알려진 제약**: WebCodecs 폴백 경로에서는 `<video>` 요소가 없어 WebAudio로 소리를 붙일 수 없으므로 미리보기·내보내기가 **무음**입니다(화면 보정은 동일). MP4Box.js는 AAC `wave` 원자 등에서 콘솔에 `[BoxParser]` 경고를 한 줄 남길 수 있으나 동작에는 영향이 없습니다. `?wc=1` 쿼리로 `<video>` 경로를 건너뛰고 WebCodecs 디코딩을 강제해 테스트할 수 있습니다.
   - 재생 버튼을 누르면 사용자 제스처 안에서 음소거를 해제해 재생하고, `NotAllowedError`가 나면 음소거 상태로 재시도합니다. 영상 내보내기 중에는 음소거를 해제해 WebAudio로 소리를 실어 보내고(오디오 트랙이 없거나 iOS가 막으면 무음으로 내보냄), `loop()`은 `!paused || seeking || needsRedraw`일 때마다 텍스처를 갱신합니다.
 - 사진은 `createImageBitmap(..., {imageOrientation:'from-image'})`로 디코딩해 아이폰 세로 사진의 EXIF 회전을 반영합니다.
 - 영상 출력 형식: iOS/Safari는 `video/mp4`(가능하면 H.264/AAC), Chrome·Android·Firefox는 `video/webm`(VP9/Opus)을 우선 선택하고, 안 되면 지원되는 형식으로 자동 대체합니다.
