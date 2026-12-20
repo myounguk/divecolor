@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#071422">
+  <meta name="description" content="수중 사진·영상 색 보정 — 붉은빛 복원, 초록·파랑 물빛 제거, 프리셋과 미세 조절, 전후 비교. 무료 · 워터마크 없음 · 기기 안에서만 처리.">
+  <meta name="format-detection" content="telephone=no">
+  <title>DiveColor · SCUBA HOLIC 수중 색 보정</title>
+
+  <link rel="manifest" href="manifest.json">
+  <link rel="icon" type="image/png" href="icon-192.png">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="DiveColor">
+
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="DiveColor · SCUBA HOLIC 수중 색 보정">
+  <meta property="og:description" content="물속 사진·영상을 무료로, 워터마크 없이 자연스러운 색으로. SCUBA HOLIC 제주.">
+  <meta property="og:image" content="icon-512.png">
+
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="app">
+    <header class="app-header">
+      <div class="brand-mark" aria-hidden="true"><img src="icon-192.png" alt="" width="40" height="40"></div>
+      <div class="brand-text">
+        <h1>Dive<span>Color</span></h1>
+        <p>SCUBA HOLIC 수중 색 보정</p>
+      </div>
+      <span class="pill-free">100% 무료</span>
+    </header>
+
+    <main>
+      <!-- 미리보기 + 비교 -->
+      <section class="card stage-card" aria-label="미리보기">
+        <div class="stage" id="stage">
+          <div class="stage-empty" id="stageEmpty">
+            <div class="empty-icon" aria-hidden="true">
+              <svg viewBox="0 0 30 28" fill="none">
+                <rect x="3" y="3" width="24" height="15" rx="7" stroke="currentColor" stroke-width="2"/>
+                <circle cx="10.3" cy="10.5" r="3" stroke="currentColor" stroke-width="1.7"/>
+                <circle cx="19.7" cy="10.5" r="3" stroke="currentColor" stroke-width="1.7"/>
+                <path d="M5.5 23.6c1.6 1.4 3.2 1.4 4.8 0s3.2-1.4 4.8 0 3.2 1.4 4.8 0 3.2-1.4 4.6-.1" stroke="#7dd3fc" stroke-width="2" stroke-linecap="round"/>
+              </svg>
+            </div>
+            <p class="empty-title">수중 사진·영상을 골라 주세요</p>
+            <p class="empty-desc">푸르스름하게 죽은 물속 색이 몇 초 만에 자연스럽게 돌아와요.</p>
+          </div>
+
+          <div class="canvas-wrap" id="canvasWrap" hidden>
+            <canvas id="preview" width="1280" height="960" aria-label="보정 미리보기"></canvas>
+            <div class="split-label split-label-left" id="splitLabelLeft">원본</div>
+            <div class="split-label split-label-right" id="splitLabelRight">보정</div>
+            <button type="button" class="split-handle" id="splitHandle" role="slider" aria-label="원본과 보정 결과 비교선" aria-valuemin="2" aria-valuemax="98" aria-valuenow="50" aria-orientation="horizontal">
+              <span class="split-grip" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none"><path d="M9 6l-5 6 5 6M15 6l5 6-5 6" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </span>
+            </button>
+            <div class="watermark" id="wmPreview" hidden>
+              <svg viewBox="0 0 30 28" aria-hidden="true">
+                <rect x="3" y="3" width="24" height="15" rx="7" fill="none" stroke="currentColor" stroke-width="2.4"/>
+                <circle cx="10.3" cy="10.5" r="3.1" fill="none" stroke="currentColor" stroke-width="2"/>
+                <circle cx="19.7" cy="10.5" r="3.1" fill="none" stroke="currentColor" stroke-width="2"/>
+                <path d="M5.5 23.6c1.6 1.4 3.2 1.4 4.8 0s3.2-1.4 4.8 0 3.2 1.4 4.8 0 3.2-1.4 4.6-.1" fill="none" stroke="#7dd3fc" stroke-width="2.2" stroke-linecap="round"/>
+              </svg>
+              <span id="wmText">SCUBA HOLIC</span>
+            </div>
+            <div class="orig-badge" id="origBadge" hidden>원본 보는 중</div>
+            <div class="export-badge" id="exportBadge" hidden>영상 내보내는 중…</div>
+          </div>
+        </div>
+
+        <div class="media-bar">
+          <input type="file" id="fileInput" class="visually-hidden" accept="image/*,video/*">
+          <label for="fileInput" class="btn btn-primary" id="btnPick">📁 사진·영상 가져오기</label>
+          <button type="button" class="btn btn-ghost" id="btnSample">✨ 샘플 사진으로 체험하기</button>
+        </div>
+
+        <div class="compare-bar" id="compareBar" hidden>
+          <div class="seg-group" role="group" aria-label="비교 모드">
+            <button type="button" class="seg is-active" id="btnSplit" aria-pressed="true">분할 비교</button>
+            <button type="button" class="seg" id="btnResult" aria-pressed="false">보정 결과만</button>
+          </div>
+          <button type="button" class="btn btn-hold" id="btnHold">👆 길게 눌러 원본</button>
+        </div>
+
+        <div class="video-bar" id="videoBar" hidden>
+          <button type="button" class="btn btn-round" id="btnPlay" aria-label="영상 재생">▶</button>
+          <input type="range" id="videoSeek" min="0" max="1000" step="1" value="0" aria-label="영상 재생 위치">
+          <span class="video-time" id="videoTime">0:00 / 0:00</span>
+        </div>
+      </section>
+
+      <!-- 프리셋 -->
+      <section class="card presets-card" aria-label="프리셋">
+        <div class="card-head">
+          <h2>프리셋</h2>
+          <span class="hint" id="presetLabel">자동 보정</span>
+        </div>
+        <div class="preset-row" id="presetRow" role="group" aria-label="보정 프리셋">
+          <button type="button" class="chip is-active" data-preset="auto"><span class="emo" aria-hidden="true">🌊</span>자동 보정</button>
+          <button type="button" class="chip" data-preset="shallow"><span class="emo" aria-hidden="true">🏖️</span>얕은 물 (0~10m)</button>
+          <button type="button" class="chip" data-preset="deep"><span class="emo" aria-hidden="true">🤿</span>깊은 물 (10~30m)</button>
+          <button type="button" class="chip" data-preset="green"><span class="emo" aria-hidden="true">🌿</span>초록 물 (제주·탁한 물)</button>
+          <button type="button" class="chip" data-preset="original"><span class="emo" aria-hidden="true">✨</span>원본</button>
+        </div>
+      </section>
+
+      <!-- 보정 조절 -->
+      <section class="card adjust-card" aria-label="보정 조절">
+        <button type="button" class="card-head collapsible" id="adjustToggle" aria-expanded="true" aria-controls="adjustBody">
+          <h2>보정 조절</h2>
+          <span class="chev" aria-hidden="true">▾</span>
+        </button>
+        <div class="adjust-body" id="adjustBody">
+          <div class="slider-list" id="sliderList"></div>
+          <div class="adjust-foot">
+            <button type="button" class="btn btn-small" id="btnReanalyze">🎯 프레임 다시 분석</button>
+            <button type="button" class="btn btn-small" id="btnResetAdjust">↺ 프리셋 값으로</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- 워터마크 -->
+      <section class="card watermark-card" aria-label="워터마크">
+        <div class="card-head">
+          <h2>워터마크</h2>
+          <span class="hint" id="wmHint">깔끔하게 없음</span>
+        </div>
+        <div class="seg-group wm-options" role="radiogroup" aria-label="워터마크 표시">
+          <button type="button" role="radio" class="seg is-active" id="wmNone" aria-checked="true">없음 (깔끔하게)</button>
+          <button type="button" role="radio" class="seg" id="wmOn" aria-checked="false">SCUBA HOLIC</button>
+        </div>
+        <div class="wm-custom" id="wmCustom" hidden>
+          <label class="visually-hidden" for="wmInput">워터마크 문구</label>
+          <input type="text" id="wmInput" value="SCUBA HOLIC" maxlength="20" autocomplete="off" spellcheck="false" placeholder="SCUBA HOLIC">
+        </div>
+      </section>
+
+      <!-- 내보내기 -->
+      <section class="card export-card" id="exportCard" aria-label="내보내기">
+        <div class="card-head">
+          <h2>내보내기</h2>
+        </div>
+
+        <div id="photoExport" hidden>
+          <div class="export-actions">
+            <button type="button" class="btn btn-primary" id="btnPhotoSave">📥 고화질 사진 저장</button>
+            <button type="button" class="btn btn-ghost" id="btnPhotoShare" hidden>📤 사진첩에 저장 / 공유</button>
+          </div>
+          <p class="status" id="photoStatus" role="status" aria-live="polite"></p>
+        </div>
+
+        <div id="videoExport" hidden>
+          <p class="long-note" id="longNote" hidden>⏱ 60초가 넘는 영상은 휴대폰 Safari에서 내보내기가 불안정할 수 있어요. 60초 이하로 나눠서 내보내는 편이 안전해요.</p>
+          <button type="button" class="btn btn-primary" id="btnVideoExport">🎬 영상 보정 내보내기</button>
+          <div class="progress-panel" id="progressPanel" hidden>
+            <div class="progress-top">
+              <span id="progressText">내보내는 중… 0%</span>
+              <button type="button" class="btn btn-small btn-danger" id="btnCancelExport">취소</button>
+            </div>
+            <div class="progress-track" role="progressbar" aria-label="영상 내보내기 진행률" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="progressTrack">
+              <div class="progress-fill" id="progressFill"></div>
+            </div>
+          </div>
+          <p class="status" id="videoStatus" role="status" aria-live="polite"></p>
+          <div class="export-actions" id="videoResult" hidden>
+            <button type="button" class="btn btn-primary" id="btnVideoSave">⬇️ 영상 저장</button>
+            <button type="button" class="btn btn-ghost" id="btnVideoShare" hidden>📤 공유하기</button>
+          </div>
+        </div>
+
+        <p class="status" id="exportHint">사진이나 영상을 먼저 불러오면 여기에 저장 버튼이 나타나요.</p>
+      </section>
+    </main>
+
+    <footer class="app-footer">
+      <p>사진과 영상은 이 기기 안에서만 처리돼요. 서버로 전송하지 않아요.</p>
+      <p>DiveColor · SCUBA HOLIC 제주 — 무료 · 워터마크 없음 · 오프라인 사용 가능</p>
+    </footer>
+  </div>
+
+  <script src="app.js" defer></script>
+</body>
+</html>

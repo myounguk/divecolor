@@ -1,0 +1,2179 @@
+/* ============================================================================
+ * DiveColor · SCUBA HOLIC 수중 색 보정
+ * Zero-dependency underwater photo & video color correction (WebGL + Canvas2D fallback)
+ * ========================================================================== */
+(function () {
+  'use strict';
+
+  /* ---------------------------------------------------------------- utils */
+  function $(id) { return document.getElementById(id); }
+  function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+  function pad2(n) { return (n < 10 ? '0' : '') + n; }
+  function fmtTime(sec) {
+    sec = Math.max(0, Math.floor(sec || 0));
+    return Math.floor(sec / 60) + ':' + pad2(sec % 60);
+  }
+  function fmtBytes(b) {
+    if (b < 1024) return b + ' B';
+    if (b < 1048576) return (b / 1024).toFixed(0) + ' KB';
+    return (b / 1048576).toFixed(1) + ' MB';
+  }
+  function nowStamp() {
+    var d = new Date();
+    return '' + d.getFullYear() + pad2(d.getMonth() + 1) + pad2(d.getDate()) + '_' + pad2(d.getHours()) + pad2(d.getMinutes()) + pad2(d.getSeconds());
+  }
+  function nextFrame() { return new Promise(function (r) { requestAnimationFrame(function () { r(); }); }); }
+  function smoothstep(e0, e1, x) { var t = clamp((x - e0) / (e1 - e0), 0, 1); return t * t * (3 - 2 * t); }
+  function cloneParams(p) {
+    return {
+      strength: p.strength, redBoost: p.redBoost, tint: p.tint, blueSuppress: p.blueSuppress,
+      contrast: p.contrast, saturation: p.saturation, dehaze: p.dehaze,
+      gains: p.gains.slice(), haze: p.haze.slice()
+    };
+  }
+
+  /* -------------------------------------------------------------- presets */
+  var PRESETS = {
+    shallow: {
+      label: '얕은 물 (0~10m)',
+      strength: 0.72, redBoost: 0.40, tint: 0.10, blueSuppress: 0.18,
+      contrast: 1.08, saturation: 1.14, dehaze: 0.16,
+      gains: [1.22, 1.03, 0.96], haze: [0.06, 0.22, 0.30]
+    },
+    deep: {
+      label: '깊은 물 (10~30m)',
+      strength: 1.02, redBoost: 0.88, tint: 0.30, blueSuppress: 0.40,
+      contrast: 1.18, saturation: 1.22, dehaze: 0.32,
+      gains: [1.75, 1.08, 0.88], haze: [0.04, 0.20, 0.34]
+    },
+    green: {
+      label: '초록 물 (제주·탁한 물)',
+      strength: 1.04, redBoost: 0.74, tint: 0.58, blueSuppress: 0.14,
+      contrast: 1.18, saturation: 1.12, dehaze: 0.32,
+      gains: [1.55, 0.95, 1.0], haze: [0.06, 0.28, 0.22]
+    },
+    original: {
+      label: '원본',
+      strength: 0, redBoost: 0, tint: 0, blueSuppress: 0,
+      contrast: 1, saturation: 1, dehaze: 0,
+      gains: [1, 1, 1], haze: [0.05, 0.20, 0.30]
+    }
+  };
+
+  /* ---------------------------------------------------------------- state */
+  var state = {
+    mediaType: null,          // 'image' | 'video' | null
+    mediaName: '',
+    sourceW: 0, sourceH: 0,
+    previewW: 0, previewH: 0,
+    imgSource: null,
+    textureSource: null,      // what is uploaded to the GL texture (may be capped)
+    imgURL: null,
+    videoURL: null,
+    videoEl: null,
+    preset: 'auto',
+    basePreset: 'auto',
+    isCustom: false,
+    params: cloneParams(PRESETS.deep),
+    analysis: null,
+    split: 0.5,
+    splitMode: true,
+    holdOriginal: false,
+    watermarkOn: false,
+    watermarkText: 'SCUBA HOLIC',
+    exporting: false,
+    exportCancelled: false,
+    exportError: '',
+    exportResult: null,
+    exportW: 0, exportH: 0,
+    exportStream: null,
+    composeCanvas: null,
+    composeCtx: null,
+    wmLayer: null,
+    recorder: null,
+    recMime: '',
+    chunks: [],
+    audioAttached: false,
+    lastVideoTime: -1,
+    needsRedraw: false,
+    seekDragging: false
+  };
+
+  var canvas, stage;
+  var gl = null, prog = null, glBuf = null, glTex = null;
+  var loc = {};
+  var ctx2d = null;
+  var rendererKind = 'none';
+  var maxTexSize = 4096;
+  var audioGraph = { ctx: null, src: null, dest: null };
+
+  /* -------------------------------------------------------- WebGL shaders */
+  var VERT_SRC = [
+    'attribute vec2 a_pos;',
+    'varying vec2 v_uv;',
+    'void main() {',
+    '  v_uv = a_pos * 0.5 + 0.5;',
+    '  gl_Position = vec4(a_pos, 0.0, 1.0);',
+    '}'
+  ].join('\n');
+
+  var FRAG_SRC = [
+    'precision highp float;',
+    'varying vec2 v_uv;',
+    'uniform sampler2D u_tex;',
+    'uniform float u_strength;',
+    'uniform float u_redBoost;',
+    'uniform float u_tint;',
+    'uniform float u_blueSuppress;',
+    'uniform float u_contrast;',
+    'uniform float u_saturation;',
+    'uniform float u_dehaze;',
+    'uniform float u_split;',
+    'uniform float u_showOriginal;',
+    'uniform vec3 u_gains;',
+    'uniform vec3 u_haze;',
+    '',
+    'float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }',
+    '',
+    'vec3 softClip(vec3 x) {',
+    '  vec3 k = vec3(0.86);',
+    '  vec3 lo = min(x, k);',
+    '  vec3 over = max(x - k, vec3(0.0));',
+    '  return lo + 0.14 * (1.0 - exp(-over / 0.14));',
+    '}',
+    '',
+    'void main() {',
+    '  vec2 uv = vec2(v_uv.x, 1.0 - v_uv.y);',
+    '  vec3 orig = clamp(texture2D(u_tex, uv).rgb, 0.0, 1.0);',
+    '',
+    '  float s = clamp(u_strength, 0.0, 1.5);',
+    '  vec3 c = orig;',
+    '',
+    '  // 1) per-channel restoration gains (red is absorbed first in water)',
+    '  c *= pow(max(u_gains, vec3(0.05)), vec3(s));',
+    '',
+    '  // 2) red recovery derived from luminance and blue/green light, with highlight protection',
+    '  float l = luma(c);',
+    '  float rb = u_redBoost * min(s, 1.35);',
+    '  float derivedR = (l * 1.0 + (c.g * 0.5 + c.b * 0.5) * 0.32) * (0.55 + 0.45 * rb);',
+    '  float protect = 1.0 - smoothstep(0.70, 1.0, c.r);',
+    '  c.r += max(derivedR - c.r, 0.0) * rb * 0.36 * protect;',
+    '  c.r = mix(c.r, sqrt(max(c.r, 0.0)) * 0.98, rb * 0.06);',
+    '',
+    '  // 3) cyan/green cast removal: tint (+ magenta / - green) and blue suppression',
+    '  float t = u_tint * min(s, 1.25);',
+    '  float gExcess = max(c.g - max(c.r, c.b), 0.0);',
+    '  c.g -= gExcess * 0.55 * max(t, 0.0);',
+    '  c.r *= 1.0 + 0.16 * t;',
+    '  c.b *= 1.0 + 0.06 * t;',
+    '  c.g *= 1.0 - 0.16 * t;',
+    '',
+    '  float bs = u_blueSuppress * min(s, 1.25);',
+    '  float bExcess = max(c.b - max(c.r, c.g), 0.0);',
+    '  c.b -= bExcess * 0.40 * max(bs, 0.0);',
+    '  c.b *= 1.0 - 0.15 * bs;',
+    '  c.b *= 1.0 - 0.08 * min(bs, 0.0);',
+    '  c.r *= 1.0 + 0.05 * max(bs, 0.0);',
+    '',
+    '  // 4) dehaze: remove the cyan/blue veil estimated from the darkest pixels',
+    '  float d = clamp(u_dehaze * s, 0.0, 1.0) * 0.55;',
+    '  vec3 veil = clamp(u_haze, vec3(0.0), vec3(0.55)) * d;',
+    '  c = (c - veil) / max(vec3(1.0) - veil, vec3(0.25));',
+    '  c = max(c, vec3(0.0));',
+    '',
+    '  // 5) contrast around a midtone pivot (with a soft S-curve) and saturation',
+    '  c = min(c, vec3(1.4));',
+    '  c = (c - 0.42) * u_contrast + 0.42;',
+    '  float k = 0.22 * max(clamp(u_contrast - 1.0, -0.5, 0.8), 0.0);',
+    '  vec3 sc = clamp(c, 0.0, 1.0);',
+    '  sc = sc * sc * (3.0 - 2.0 * sc);',
+    '  c = mix(c, sc, vec3(k));',
+    '  c = max(c, vec3(0.0));',
+    '  float l2 = luma(c);',
+    '  c = mix(vec3(l2), c, u_saturation);',
+    '',
+    '  // 6) highlight protection and soft clip',
+    '  c = softClip(max(c, vec3(0.0)));',
+    '',
+    '  vec3 outc = c;',
+    '  if (u_showOriginal > 0.5 || v_uv.x < u_split) {',
+    '    outc = orig;',
+    '  }',
+    '',
+    '  // divider hairline drawn in-shader (matches the DOM handle)',
+    '  if (u_showOriginal < 0.5 && u_split > 0.0005 && u_split < 0.9995) {',
+    '    float edge = 1.0 - smoothstep(0.0, 0.0016, abs(v_uv.x - u_split));',
+    '    outc = mix(outc, vec3(1.0), edge * 0.85);',
+    '  }',
+    '',
+    '  gl_FragColor = vec4(clamp(outc, 0.0, 1.0), 1.0);',
+    '}'
+  ].join('\n');
+
+  /* ------------------------------------------------------------- renderer */
+  function compileShader(type, src) {
+    var sh = gl.createShader(type);
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+      var log = gl.getShaderInfoLog(sh);
+      gl.deleteShader(sh);
+      throw new Error('shader compile failed: ' + log);
+    }
+    return sh;
+  }
+
+  function setupGL() {
+    gl = canvas.getContext('webgl', {
+      alpha: false, antialias: false, depth: false, stencil: false,
+      preserveDrawingBuffer: false, powerPreference: 'high-performance'
+    }) || canvas.getContext('experimental-webgl', { alpha: false, antialias: false });
+    if (!gl) return false;
+    var vs = compileShader(gl.VERTEX_SHADER, VERT_SRC);
+    var fs = compileShader(gl.FRAGMENT_SHADER, FRAG_SRC);
+    var p = gl.createProgram();
+    gl.attachShader(p, vs);
+    gl.attachShader(p, fs);
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+      throw new Error('program link failed: ' + gl.getProgramInfoLog(p));
+    }
+    prog = p;
+    gl.useProgram(prog);
+
+    glBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, glBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+    var aPos = gl.getAttribLocation(prog, 'a_pos');
+    gl.enableVertexAttribArray(aPos);
+    gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+
+    var names = ['u_tex', 'u_strength', 'u_redBoost', 'u_tint', 'u_blueSuppress', 'u_contrast', 'u_saturation', 'u_dehaze', 'u_split', 'u_showOriginal', 'u_gains', 'u_haze'];
+    for (var i = 0; i < names.length; i++) loc[names[i]] = gl.getUniformLocation(prog, names[i]);
+
+    glTex = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, glTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    gl.disable(gl.DEPTH_TEST);
+    gl.disable(gl.BLEND);
+    return true;
+  }
+
+  function initRenderer() {
+    canvas = $('preview');
+    stage = $('stage');
+    try {
+      if (setupGL()) {
+        rendererKind = 'webgl';
+        maxTexSize = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 4096;
+        canvas.addEventListener('webglcontextlost', function (e) { e.preventDefault(); }, false);
+        canvas.addEventListener('webglcontextrestored', function () {
+          try {
+            if (setupGL()) {
+              if (state.mediaType === 'image' && state.textureSource) uploadTexture(state.textureSource);
+              state.needsRedraw = true;
+            }
+          } catch (err) { /* stay silent */ }
+        }, false);
+        return;
+      }
+    } catch (e) {
+      gl = null;
+    }
+    try {
+      ctx2d = canvas.getContext('2d', { willReadFrequently: true });
+      if (ctx2d) rendererKind = 'canvas2d';
+    } catch (e2) { ctx2d = null; }
+    if (rendererKind === 'none') console.warn('DiveColor: no canvas renderer available');
+  }
+
+  function uploadTexture(source) {
+    if (!gl || !glTex || !source) return;
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, glTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+  }
+
+  function drawGL(override) {
+    if (!gl || !prog) return;
+    var p = state.params;
+    var split = (override && typeof override.split === 'number') ? override.split : (state.splitMode ? state.split : 0);
+    var showOrig = (override && typeof override.showOriginal === 'number') ? override.showOriginal : (state.holdOriginal ? 1 : 0);
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.useProgram(prog);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, glTex);
+    gl.uniform1i(loc.u_tex, 0);
+    gl.uniform1f(loc.u_strength, p.strength);
+    gl.uniform1f(loc.u_redBoost, p.redBoost);
+    gl.uniform1f(loc.u_tint, p.tint);
+    gl.uniform1f(loc.u_blueSuppress, p.blueSuppress);
+    gl.uniform1f(loc.u_contrast, p.contrast);
+    gl.uniform1f(loc.u_saturation, p.saturation);
+    gl.uniform1f(loc.u_dehaze, p.dehaze);
+    gl.uniform1f(loc.u_split, split);
+    gl.uniform1f(loc.u_showOriginal, showOrig);
+    gl.uniform3f(loc.u_gains, p.gains[0], p.gains[1], p.gains[2]);
+    gl.uniform3f(loc.u_haze, p.haze[0], p.haze[1], p.haze[2]);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+
+  /* ------------------------------------- CPU fallback (mirrors the shader) */
+  function softClipJS(x) {
+    if (x <= 0.86) return x;
+    return 0.86 + 0.14 * (1 - Math.exp(-(x - 0.86) / 0.14));
+  }
+
+  function processRGBA(data, w, h, p, opt) {
+    var strength = clamp(p.strength, 0, 1.5);
+    var gR = Math.pow(Math.max(p.gains[0], 0.05), strength);
+    var gG = Math.pow(Math.max(p.gains[1], 0.05), strength);
+    var gB = Math.pow(Math.max(p.gains[2], 0.05), strength);
+    var rb = p.redBoost * Math.min(strength, 1.35);
+    var tTint = p.tint * Math.min(strength, 1.25);
+    var tBlue = p.blueSuppress * Math.min(strength, 1.25);
+    var d = clamp(p.dehaze * strength, 0, 1) * 0.55;
+    var veilR = clamp(p.haze[0], 0, 0.55) * d;
+    var veilG = clamp(p.haze[1], 0, 0.55) * d;
+    var veilB = clamp(p.haze[2], 0, 0.55) * d;
+    var invR = 1 / Math.max(1 - veilR, 0.25);
+    var invG = 1 / Math.max(1 - veilG, 0.25);
+    var invB = 1 / Math.max(1 - veilB, 0.25);
+    var contrast = p.contrast;
+    var sat = p.saturation;
+    var sK = 0.22 * Math.max(clamp(contrast - 1.0, -0.5, 0.8), 0);
+    var rbLift = rb * 0.36;
+    var rbMix = rb * 0.06;
+    var tintPos = Math.max(tTint, 0);
+    var bluePos = Math.max(tBlue, 0);
+    var blueNeg = Math.min(tBlue, 0);
+    var split = opt.split, showOrig = opt.showOriginal, line = opt.line;
+    var whiteBlend = 0.85;
+
+    for (var y = 0; y < h; y++) {
+      var nx = (y + 0.5) / h;
+      for (var x = 0; x < w; x++) {
+        var i = (y * w + x) * 4;
+        var or = data[i] / 255, og = data[i + 1] / 255, ob = data[i + 2] / 255;
+        var mixedX = (x + 0.5) / w;
+        var useOrig = showOrig > 0.5 || mixedX < split;
+        if (useOrig) {
+          data[i] = or * 255; data[i + 1] = og * 255; data[i + 2] = ob * 255;
+          continue;
+        }
+        var r = or, g = og, b = ob;
+        // 1) gains
+        r *= gR; g *= gG; b *= gB;
+        // 2) red recovery
+        var l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        var derivedR = (l * 1.0 + (g * 0.5 + b * 0.5) * 0.32) * (0.55 + 0.45 * rb);
+        var protect = 1 - smoothstep(0.70, 1.0, r);
+        var lift = Math.max(derivedR - r, 0) * rbLift * protect;
+        r += lift;
+        r = r + (Math.sqrt(Math.max(r, 0)) * 0.98 - r) * rbMix;
+        // 3) tint & blue suppression
+        var gEx = Math.max(g - Math.max(r, b), 0);
+        g -= gEx * 0.55 * tintPos;
+        r *= 1 + 0.16 * tTint;
+        b *= 1 + 0.06 * tTint;
+        g *= 1 - 0.16 * tTint;
+        var bEx = Math.max(b - Math.max(r, g), 0);
+        b -= bEx * 0.40 * bluePos;
+        b *= 1 - 0.15 * tBlue;
+        b *= 1 - 0.08 * blueNeg;
+        r *= 1 + 0.05 * bluePos;
+        // 4) dehaze
+        r = Math.max((r - veilR) * invR, 0);
+        g = Math.max((g - veilG) * invG, 0);
+        b = Math.max((b - veilB) * invB, 0);
+        // 5) contrast + S-curve
+        r = Math.min(r, 1.4); g = Math.min(g, 1.4); b = Math.min(b, 1.4);
+        r = (r - 0.42) * contrast + 0.42;
+        g = (g - 0.42) * contrast + 0.42;
+        b = (b - 0.42) * contrast + 0.42;
+        if (sK > 0) {
+          var cr = clamp(r, 0, 1), cg = clamp(g, 0, 1), cb = clamp(b, 0, 1);
+          r = r + (cr * cr * (3 - 2 * cr) - r) * sK;
+          g = g + (cg * cg * (3 - 2 * cg) - g) * sK;
+          b = b + (cb * cb * (3 - 2 * cb) - b) * sK;
+        }
+        r = Math.max(r, 0); g = Math.max(g, 0); b = Math.max(b, 0);
+        // saturation
+        var l2 = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        r = l2 + (r - l2) * sat;
+        g = l2 + (g - l2) * sat;
+        b = l2 + (b - l2) * sat;
+        // soft clip
+        r = softClipJS(Math.max(r, 0));
+        g = softClipJS(Math.max(g, 0));
+        b = softClipJS(Math.max(b, 0));
+        // hairline
+        if (line && Math.abs(mixedX - split) < 0.0016) {
+          r = r + (1 - r) * whiteBlend;
+          g = g + (1 - g) * whiteBlend;
+          b = b + (1 - b) * whiteBlend;
+        }
+        data[i] = clamp(r * 255, 0, 255);
+        data[i + 1] = clamp(g * 255, 0, 255);
+        data[i + 2] = clamp(b * 255, 0, 255);
+      }
+    }
+  }
+
+  function drawCPU(override) {
+    if (!ctx2d) return;
+    var src = state.mediaType === 'video' ? state.videoEl : state.imgSource;
+    if (!src) return;
+    var w = canvas.width, h = canvas.height;
+    ctx2d.setTransform(1, 0, 0, 1, 0, 0);
+    ctx2d.clearRect(0, 0, w, h);
+    try { ctx2d.drawImage(src, 0, 0, w, h); } catch (e) { return; }
+    var img;
+    try { img = ctx2d.getImageData(0, 0, w, h); } catch (e) { return; }
+    var split = (override && typeof override.split === 'number') ? override.split : (state.splitMode ? state.split : 0);
+    var showOrig = (override && typeof override.showOriginal === 'number') ? override.showOriginal : (state.holdOriginal ? 1 : 0);
+    var line = showOrig < 0.5 && split > 0.0005 && split < 0.9995;
+    processRGBA(img.data, w, h, state.params, { split: split, showOriginal: showOrig, line: line });
+    ctx2d.putImageData(img, 0, 0);
+  }
+
+  function renderInternal(exportMode) {
+    if (!state.mediaType) return;
+    var override = exportMode ? { split: 0, showOriginal: 0 } : null;
+    if (rendererKind === 'webgl') drawGL(override);
+    else if (rendererKind === 'canvas2d') drawCPU(override);
+  }
+
+  function requestRender() {
+    if (!state.mediaType) return;
+    if (state.mediaType === 'image') renderInternal(false);
+    else state.needsRedraw = true;
+  }
+
+  /* ------------------------------------------------------ frame analysis */
+  var probeCanvas = document.createElement('canvas');
+  var probeCtx = null;
+  function getProbeCtx() {
+    if (!probeCtx) probeCtx = probeCanvas.getContext('2d', { willReadFrequently: true });
+    return probeCtx;
+  }
+  function percentileFromHist(hist, total, p) {
+    var target = total * p, acc = 0;
+    for (var i = 0; i < 256; i++) { acc += hist[i]; if (acc >= target) return i / 255; }
+    return 1;
+  }
+
+  function analyzeFrame(source, sw, sh) {
+    var pc = getProbeCtx();
+    if (!pc) return null;
+    var MAX = 160;
+    var scale = Math.min(1, MAX / Math.max(sw, sh, 1));
+    var w = Math.max(8, Math.round(sw * scale));
+    var h = Math.max(8, Math.round(sh * scale));
+    probeCanvas.width = w; probeCanvas.height = h;
+    pc.clearRect(0, 0, w, h);
+    pc.drawImage(source, 0, 0, w, h);
+    var img = pc.getImageData(0, 0, w, h);
+    var d = img.data, n = w * h;
+    var hR = new Uint32Array(256), hG = new Uint32Array(256), hB = new Uint32Array(256), hL = new Uint32Array(256);
+    for (var i = 0, k = 0; i < n; i++, k += 4) {
+      var r = d[k], g = d[k + 1], b = d[k + 2];
+      hR[r]++; hG[g]++; hB[b]++;
+      hL[Math.min(255, Math.round(0.2126 * r + 0.7152 * g + 0.0722 * b))]++;
+    }
+    var sumR = 0, sumG = 0, sumB = 0;
+    for (var v = 0; v < 256; v++) { sumR += v * hR[v]; sumG += v * hG[v]; sumB += v * hB[v]; }
+    var meanR = sumR / (n * 255), meanG = sumG / (n * 255), meanB = sumB / (n * 255);
+    var r95 = percentileFromHist(hR, n, 0.95);
+    var g95 = percentileFromHist(hG, n, 0.95);
+    var b95 = percentileFromHist(hB, n, 0.95);
+    var l5 = percentileFromHist(hL, n, 0.05);
+    var l95 = percentileFromHist(hL, n, 0.95);
+    var darkThreshold = Math.round(percentileFromHist(hL, n, 0.04) * 255);
+    var dr = 0, dg = 0, db = 0, dc = 0;
+    for (var j = 0, kk = 0; j < n; j++, kk += 4) {
+      var rr = d[kk], gg = d[kk + 1], bb = d[kk + 2];
+      var lum = 0.2126 * rr + 0.7152 * gg + 0.0722 * bb;
+      if (lum <= darkThreshold + 1) { dr += rr; dg += gg; db += bb; dc++; }
+    }
+    if (!dc) { dr = 16; dg = 48; db = 70; dc = 1; }
+    var haze = [
+      clamp(dr / dc / 255, 0.02, 0.5),
+      clamp(dg / dc / 255, 0.04, 0.5),
+      clamp(db / dc / 255, 0.06, 0.5)
+    ];
+
+    var redDeficit = Math.max(0, (meanG + meanB) / 2 - meanR);   // 0..1
+    var greenCast = meanG - meanB;                                // + means green dominates
+    var blueCast = meanB - meanR;
+    var range = Math.max(0.05, l95 - l5);
+
+    var target = Math.max(g95, b95);
+    var gainR = clamp((target * 0.88) / Math.max(r95, 0.06), 1.0, 2.8);
+    var gainG = clamp((target * 0.86) / Math.max(g95, 0.06), 0.85, 1.12);
+    var gainB = clamp((target * 0.86) / Math.max(b95, 0.06), 0.82, 1.05);
+
+    var strength = clamp(0.50 + redDeficit * 0.95, 0.4, 1.0);
+    var redBoost = clamp(redDeficit * 1.0 + 0.05, 0.12, 0.62);
+    var tint = greenCast > 0
+      ? clamp(0.18 + greenCast * 2.6, 0.05, 0.80)
+      : clamp(0.10 + greenCast * 1.0, 0.02, 0.30);
+    var blueSuppress = clamp(blueCast * 0.9 - 0.02, 0.0, 0.55);
+    var contrast = clamp(1.03 + (1 - range) * 0.32, 1.0, 1.22);
+    var saturation = clamp(1.06 + redDeficit * 0.45, 1.03, 1.26);
+    var darkLum = percentileFromHist(hL, n, 0.04);
+    var dehaze = clamp((darkLum - 0.03) * 1.1 + 0.05, 0.08, 0.4);
+
+    return {
+      params: {
+        strength: strength, redBoost: redBoost, tint: tint, blueSuppress: blueSuppress,
+        contrast: contrast, saturation: saturation, dehaze: dehaze,
+        gains: [gainR, gainG, gainB], haze: haze
+      },
+      stats: {
+        meanR: +meanR.toFixed(4), meanG: +meanG.toFixed(4), meanB: +meanB.toFixed(4),
+        r95: +r95.toFixed(4), g95: +g95.toFixed(4), b95: +b95.toFixed(4),
+        redDeficit: +redDeficit.toFixed(4), greenCast: +greenCast.toFixed(4), blueCast: +blueCast.toFixed(4),
+        darkLum: +darkLum.toFixed(4), range: +range.toFixed(4), haze: haze
+      }
+    };
+  }
+
+  function analyzeCurrentFrame() {
+    try {
+      if (state.mediaType === 'image' && state.imgSource) {
+        return analyzeFrame(state.imgSource, state.sourceW, state.sourceH);
+      }
+      if (state.mediaType === 'video' && state.videoEl && state.videoEl.readyState >= 2) {
+        return analyzeFrame(state.videoEl, state.videoEl.videoWidth || state.sourceW, state.videoEl.videoHeight || state.sourceH);
+      }
+    } catch (e) { console.warn('DiveColor analyze failed', e); }
+    return null;
+  }
+
+  /* -------------------------------------------------- params / sliders UI */
+  function pctFmt(v) { return Math.round(v * 100) + '%'; }
+  function signedFmt(v) { var r = Math.round(v * 100); return (r > 0 ? '+' : '') + r; }
+
+  var SLIDERS = [
+    { key: 'strength', id: 'sl-strength', label: '전체 강도', min: 0, max: 1.5, step: 0.01, fmt: pctFmt, ends: ['0%', '150%'] },
+    { key: 'redBoost', id: 'sl-redBoost', label: '붉은빛 복원', min: 0, max: 1.5, step: 0.01, fmt: pctFmt, ends: ['적게', '강하게'] },
+    { key: 'tint', id: 'sl-tint', label: '초록/마젠타 밸런스', min: -1, max: 1, step: 0.01, fmt: signedFmt, ends: ['초록 쪽', '마젠타 쪽'] },
+    { key: 'blueSuppress', id: 'sl-blueSuppress', label: '파란빛 조절', min: -1, max: 1, step: 0.01, fmt: signedFmt, ends: ['파란기 더하기', '파란기 줄이기'] },
+    { key: 'contrast', id: 'sl-contrast', label: '대비', min: 0.5, max: 1.8, step: 0.01, fmt: function (v) { return v.toFixed(2) + '×'; } },
+    { key: 'dehaze', id: 'sl-dehaze', label: '선명도 (안개 제거)', min: 0, max: 1, step: 0.01, fmt: pctFmt, ends: ['흐리게', '맑게'] },
+    { key: 'saturation', id: 'sl-saturation', label: '채도', min: 0, max: 2, step: 0.01, fmt: pctFmt, ends: ['0%', '200%'] }
+  ];
+
+  function buildSliders() {
+    var host = $('sliderList');
+    var frag = document.createDocumentFragment();
+    SLIDERS.forEach(function (cfg) {
+      var row = document.createElement('div');
+      row.className = 'slider-row';
+      var top = document.createElement('div');
+      top.className = 'slider-top';
+      var lab = document.createElement('label');
+      lab.className = 'slider-name';
+      lab.htmlFor = cfg.id;
+      lab.textContent = cfg.label;
+      var out = document.createElement('output');
+      out.className = 'slider-val';
+      out.id = 'val-' + cfg.key;
+      out.htmlFor = cfg.id;
+      top.appendChild(lab);
+      top.appendChild(out);
+      var inp = document.createElement('input');
+      inp.type = 'range';
+      inp.className = 'slider';
+      inp.id = cfg.id;
+      inp.min = cfg.min;
+      inp.max = cfg.max;
+      inp.step = cfg.step;
+      inp.setAttribute('data-key', cfg.key);
+      inp.setAttribute('aria-label', cfg.label);
+      inp.addEventListener('input', function () { onSliderInput(cfg, inp); });
+      row.appendChild(top);
+      row.appendChild(inp);
+      if (cfg.ends) {
+        var e = document.createElement('div');
+        e.className = 'slider-ends';
+        var a = document.createElement('span'); a.textContent = cfg.ends[0];
+        var b = document.createElement('span'); b.textContent = cfg.ends[1];
+        e.appendChild(a); e.appendChild(b);
+        row.appendChild(e);
+      }
+      frag.appendChild(row);
+    });
+    host.appendChild(frag);
+  }
+
+  function updateSliderUI(cfg, v) {
+    var inp = $(cfg.id);
+    var pct = ((v - cfg.min) / (cfg.max - cfg.min)) * 100;
+    inp.style.setProperty('--p', clamp(pct, 0, 100).toFixed(1) + '%');
+    var out = $('val-' + cfg.key);
+    if (out) out.textContent = cfg.fmt(v);
+  }
+
+  function syncSlidersFromParams() {
+    SLIDERS.forEach(function (cfg) {
+      var v = state.params[cfg.key];
+      var inp = $(cfg.id);
+      if (!inp) return;
+      inp.value = v;
+      updateSliderUI(cfg, v);
+    });
+  }
+
+  function onSliderInput(cfg, inp) {
+    if (!state.mediaType) return;
+    var v = parseFloat(inp.value);
+    if (isNaN(v)) return;
+    state.params[cfg.key] = v;
+    state.isCustom = true;
+    updateSliderUI(cfg, v);
+    updatePresetUI();
+    updatePresetLabel();
+    requestRender();
+  }
+
+  function round2(v) { return Math.round(v * 100) / 100; }
+
+  function setParams(p) {
+    // snap slider-backed values to the 0.01 step so the UI and shader stay exactly in sync
+    state.params = {
+      strength: clamp(round2(p.strength), 0, 1.5),
+      redBoost: clamp(round2(p.redBoost), 0, 1.5),
+      tint: clamp(round2(p.tint), -1, 1),
+      blueSuppress: clamp(round2(p.blueSuppress), -1, 1),
+      contrast: clamp(round2(p.contrast), 0.5, 1.8),
+      saturation: clamp(round2(p.saturation), 0, 2),
+      dehaze: clamp(round2(p.dehaze), 0, 1),
+      gains: p.gains ? p.gains.slice(0, 3) : [1, 1, 1],
+      haze: p.haze ? p.haze.slice(0, 3) : [0.05, 0.2, 0.3]
+    };
+  }
+
+  function applyPreset(name) {
+    if (name !== 'auto' && !PRESETS[name]) return;
+    if (name === 'auto') {
+      var res = state.mediaType ? analyzeCurrentFrame() : null;
+      if (res) { setParams(res.params); state.analysis = res.stats; }
+      else { setParams(PRESETS.deep); state.analysis = null; }
+      state.preset = 'auto'; state.basePreset = 'auto'; state.isCustom = false;
+    } else {
+      setParams(PRESETS[name]);
+      state.preset = name; state.basePreset = name; state.isCustom = false;
+    }
+    syncSlidersFromParams();
+    updatePresetUI();
+    updatePresetLabel();
+    requestRender();
+  }
+
+  function updatePresetUI() {
+    var chips = document.querySelectorAll('#presetRow .chip');
+    for (var i = 0; i < chips.length; i++) {
+      var c = chips[i];
+      var active = !state.isCustom && c.getAttribute('data-preset') === state.preset;
+      c.classList.toggle('is-active', active);
+      c.setAttribute('aria-pressed', active ? 'true' : 'false');
+    }
+  }
+
+  function updatePresetLabel() {
+    var el = $('presetLabel');
+    if (!state.mediaType) { el.textContent = '사진·영상을 불러오면 자동 분석해요'; return; }
+    if (state.isCustom) { el.textContent = '사용자 조정'; return; }
+    if (state.preset === 'auto') {
+      var p = state.params;
+      el.textContent = '자동 보정 · R×' + p.gains[0].toFixed(2) + ' G×' + p.gains[1].toFixed(2) + ' B×' + p.gains[2].toFixed(2);
+      return;
+    }
+    var pr = PRESETS[state.preset];
+    el.textContent = pr ? pr.label : '';
+  }
+
+  /* --------------------------------------------------------- media loading */
+  function disposeMedia() {
+    if (state.videoEl) {
+      try { state.videoEl.pause(); } catch (e) {}
+      try { state.videoEl.removeAttribute('src'); state.videoEl.load(); } catch (e2) {}
+      state.videoEl = null;
+    }
+    if (state.videoURL) { try { URL.revokeObjectURL(state.videoURL); } catch (e3) {} state.videoURL = null; }
+    if (state.imgURL) { try { URL.revokeObjectURL(state.imgURL); } catch (e4) {} state.imgURL = null; }
+    if (state.imgSource && typeof ImageBitmap !== 'undefined' && state.imgSource instanceof ImageBitmap) {
+      try { state.imgSource.close(); } catch (e5) {}
+    }
+    if (audioGraph.ctx) {
+      try { audioGraph.src.disconnect(); } catch (e6) {}
+      try { audioGraph.ctx.close(); } catch (e7) {}
+      audioGraph = { ctx: null, src: null, dest: null };
+    }
+    if (state.exportResult && state.exportResult.blob) {
+      state.exportResult = null;
+    }
+    state.imgSource = null;
+    state.textureSource = null;
+    state.mediaType = null;
+    state.lastVideoTime = -1;
+    state.needsRedraw = false;
+  }
+
+  function computePreviewSize(sw, sh) {
+    var MAX = 1280;
+    var sc = Math.min(1, MAX / Math.max(sw, sh, 1));
+    return { w: Math.max(2, Math.round(sw * sc)), h: Math.max(2, Math.round(sh * sc)) };
+  }
+
+  function showMediaUI(has) {
+    $('stageEmpty').hidden = has;
+    $('canvasWrap').hidden = !has;
+    $('compareBar').hidden = !has;
+    $('videoBar').hidden = !(has && state.mediaType === 'video');
+    updateSplitUI();
+    if (has) updateWatermarkPreview();
+  }
+
+  function setPhotoSource(source, sw, sh, name) {
+    disposeMedia();
+    state.mediaType = 'image';
+    state.mediaName = name || '';
+    state.imgSource = source;
+    state.sourceW = sw;
+    state.sourceH = sh;
+    var pv = computePreviewSize(sw, sh);
+    state.previewW = pv.w; state.previewH = pv.h;
+    canvas.width = pv.w; canvas.height = pv.h;
+    state.textureSource = source;
+    if (rendererKind === 'webgl') {
+      if (Math.max(sw, sh) > maxTexSize) {
+        var ts = Math.min(1, maxTexSize / Math.max(sw, sh));
+        var tc = document.createElement('canvas');
+        tc.width = Math.max(2, Math.round(sw * ts));
+        tc.height = Math.max(2, Math.round(sh * ts));
+        tc.getContext('2d').drawImage(source, 0, 0, tc.width, tc.height);
+        state.textureSource = tc;
+      }
+      uploadTexture(state.textureSource);
+    }
+    state.split = 0.5;
+    state.splitMode = true;
+    state.holdOriginal = false;
+    $('origBadge').hidden = true;
+    $('btnHold').classList.remove('is-holding');
+    showMediaUI(true);
+    updateWatermarkPreview();
+    applyPreset('auto');
+    updateExportUI();
+    clearMediaError();
+  }
+
+  async function decodeImageFile(file) {
+    if (typeof createImageBitmap === 'function') {
+      try {
+        var bmp = await createImageBitmap(file, { imageOrientation: 'from-image' });
+        if (bmp && bmp.width && bmp.height) return { source: bmp, w: bmp.width, h: bmp.height };
+      } catch (e) { /* fall through */ }
+      try {
+        var bmp2 = await createImageBitmap(file);
+        if (bmp2 && bmp2.width && bmp2.height) return { source: bmp2, w: bmp2.width, h: bmp2.height };
+      } catch (e2) { /* fall through */ }
+    }
+    return await new Promise(function (resolve, reject) {
+      var url = URL.createObjectURL(file);
+      var img = new Image();
+      img.onload = function () { resolve({ source: img, w: img.naturalWidth, h: img.naturalHeight, url: url }); };
+      img.onerror = function () { try { URL.revokeObjectURL(url); } catch (e) {} reject(new Error('이미지를 읽을 수 없어요.')); };
+      img.src = url;
+    });
+  }
+
+  async function loadImageFile(file) {
+    try {
+      setExportHint('사진을 불러오는 중…', '');
+      var dec = await decodeImageFile(file);
+      state.imgURL = dec.url || null;
+      setPhotoSource(dec.source, dec.w, dec.h, file && file.name ? file.name : '사진');
+    } catch (e) {
+      showMediaError('사진을 불러오지 못했어요. 다른 사진으로 시도해 주세요.');
+    }
+  }
+
+  function loadVideoFile(file) {
+    var url;
+    try { url = URL.createObjectURL(file); } catch (e) { showMediaError('영상을 열지 못했어요.'); return; }
+    disposeMedia();
+    showMediaUI(false);
+    updateExportUI();
+    setExportHint('영상을 불러오는 중…', '');
+    state.videoURL = url;
+    var v = document.createElement('video');
+    v.playsInline = true;
+    v.setAttribute('playsinline', '');
+    v.setAttribute('webkit-playsinline', '');
+    v.preload = 'auto';
+    v.controls = false;
+    v.loop = false;
+    v.src = url;
+    state.videoEl = v;
+    var metaDone = false;
+
+    function onMeta() {
+      if (metaDone) return;
+      metaDone = true;
+      if (!v.videoWidth || !v.videoHeight) {
+        showMediaError('이 영상은 브라우저에서 재생할 수 없는 형식이에요. 아이폰에서 찍은 MP4/MOV를 권장해요.');
+        disposeMedia();
+        showMediaUI(false);
+        updateExportUI();
+        return;
+      }
+      state.mediaType = 'video';
+      state.mediaName = file && file.name ? file.name : '영상';
+      state.sourceW = v.videoWidth;
+      state.sourceH = v.videoHeight;
+      var pv = computePreviewSize(state.sourceW, state.sourceH);
+      state.previewW = pv.w; state.previewH = pv.h;
+      canvas.width = pv.w; canvas.height = pv.h;
+      state.split = 0.5;
+      state.splitMode = true;
+      state.holdOriginal = false;
+      state.lastVideoTime = -1;
+      state.needsRedraw = true;
+      showMediaUI(true);
+      updateWatermarkPreview();
+      updateVideoTimeUI();
+      $('longNote').hidden = !(isFinite(v.duration) && v.duration > 60);
+      setPlayIcon(false);
+
+      function startAnalysis() {
+        if (state.mediaType !== 'video') return;
+        try {
+          if (rendererKind === 'webgl') updateVideoTexture(v);
+          if (rendererKind === 'canvas2d') renderInternal(false);
+          applyPreset('auto');
+          state.needsRedraw = true;
+        } catch (e) {
+          applyPreset('deep');
+        }
+      }
+      if (v.readyState >= 2) startAnalysis();
+      else v.addEventListener('loadeddata', startAnalysis, { once: true });
+
+      updateExportUI();
+      clearMediaError();
+    }
+
+    v.addEventListener('loadedmetadata', onMeta);
+    v.addEventListener('error', function () {
+      if (metaDone) return;
+      metaDone = true;
+      showMediaError('영상을 불러오지 못했어요. 다른 영상으로 시도해 주세요.');
+      disposeMedia();
+      showMediaUI(false);
+      updateExportUI();
+    });
+    v.addEventListener('play', function () { setPlayIcon(true); });
+    v.addEventListener('pause', function () { setPlayIcon(false); });
+    v.addEventListener('ended', function () {
+      setPlayIcon(false);
+      if (state.exporting && state.recorder) {
+        setExportBadge('마무리 중…');
+        try { if (state.recorder.state !== 'inactive') state.recorder.stop(); } catch (e) {}
+      }
+    });
+    v.addEventListener('timeupdate', function () {
+      if (!state.exporting) updateVideoTimeUI();
+    });
+    try { v.load(); } catch (e) {}
+  }
+
+  function updateVideoTexture(v) {
+    if (rendererKind !== 'webgl') return;
+    if (!v || v.readyState < 2) return;
+    try { uploadTexture(v); } catch (e) { /* transient frame error */ }
+  }
+
+  function setPlayIcon(playing) {
+    var b = $('btnPlay');
+    if (!b) return;
+    b.textContent = playing ? '⏸' : '▶';
+    b.setAttribute('aria-label', playing ? '영상 일시정지' : '영상 재생');
+  }
+
+  function updateVideoTimeUI() {
+    var v = state.videoEl;
+    if (!v) return;
+    var dur = isFinite(v.duration) ? v.duration : 0;
+    $('videoTime').textContent = fmtTime(v.currentTime) + ' / ' + fmtTime(dur);
+    if (!state.seekDragging) {
+      var val = dur > 0 ? clamp(v.currentTime / dur, 0, 1) * 1000 : 0;
+      var seek = $('videoSeek');
+      seek.value = String(Math.round(val));
+      seek.style.setProperty('--p', (val / 10).toFixed(1) + '%');
+    }
+  }
+
+  function onFileChosen(ev) {
+    var file = ev.target.files && ev.target.files[0];
+    try { ev.target.value = ''; } catch (e) {}
+    if (!file || state.exporting) return;
+    var type = file.type || '';
+    if (type.indexOf('video/') === 0) { loadVideoFile(file); return; }
+    if (type.indexOf('image/') === 0) { loadImageFile(file); return; }
+    if (/\.(mp4|mov|m4v|webm|ogv|3gp|mkv)$/i.test(file.name || '')) loadVideoFile(file);
+    else loadImageFile(file);
+  }
+
+  function showMediaError(msg) { setExportHint(msg, 'is-error'); }
+  function clearMediaError() { if ($('exportHint').classList.contains('is-error')) setExportHint('', ''); }
+  function setExportHint(text, cls) {
+    var el = $('exportHint');
+    el.textContent = text;
+    el.classList.remove('is-ok', 'is-error');
+    if (cls) el.classList.add(cls);
+  }
+
+  /* -------------------------------------------------- demo sample scene */
+  function rr(ctx, x, y, w, h, r) {
+    r = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+
+  function hexToRgb(hex) {
+    var h = hex.replace('#', '');
+    if (h.length === 3) h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2];
+    var n = parseInt(h, 16);
+    return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+  }
+  function mixColor(c1, c2, t) {
+    var a = hexToRgb(c1), b = hexToRgb(c2);
+    return 'rgb(' + Math.round(a[0] + (b[0] - a[0]) * t) + ',' + Math.round(a[1] + (b[1] - a[1]) * t) + ',' + Math.round(a[2] + (b[2] - a[2]) * t) + ')';
+  }
+
+  function drawBranchCoral(ctx, x, y, len, ang, width, depth, c1, c2) {
+    var x2 = x + Math.cos(ang) * len, y2 = y + Math.sin(ang) * len;
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.lineTo(x2, y2);
+    ctx.lineWidth = Math.max(2, width);
+    ctx.lineCap = 'round';
+    ctx.strokeStyle = depth <= 0 ? c2 : mixColor(c1, c2, 0.15 + (3 - Math.min(depth, 3)) * 0.12);
+    ctx.stroke();
+    if (depth <= 0) {
+      ctx.beginPath();
+      ctx.arc(x2, y2, Math.max(2, width * 0.9), 0, Math.PI * 2);
+      ctx.fillStyle = c2;
+      ctx.fill();
+      return;
+    }
+    var n = depth > 2 ? 2 : 3;
+    for (var i = 0; i < n; i++) {
+      var spread = (i - (n - 1) / 2) * 0.62 + Math.sin(x * 0.05 + depth * 1.7 + i * 2.1) * 0.14;
+      drawBranchCoral(ctx, x2, y2, len * 0.74, ang + spread, width * 0.7, depth - 1, c1, c2);
+    }
+  }
+
+  function drawFish(ctx, x, y, len, dir, color, accent, stripe) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(dir, 1);
+    // tail
+    ctx.beginPath();
+    ctx.moveTo(-len * 0.44, 0);
+    ctx.lineTo(-len * 0.8, -len * 0.34);
+    ctx.lineTo(-len * 0.68, 0);
+    ctx.lineTo(-len * 0.8, len * 0.34);
+    ctx.closePath();
+    ctx.fillStyle = accent;
+    ctx.fill();
+    // dorsal fin
+    ctx.beginPath();
+    ctx.moveTo(-len * 0.18, -len * 0.24);
+    ctx.quadraticCurveTo(len * 0.0, -len * 0.56, len * 0.2, -len * 0.22);
+    ctx.closePath();
+    ctx.fillStyle = accent;
+    ctx.fill();
+    // body
+    ctx.beginPath();
+    ctx.ellipse(0, 0, len * 0.5, len * 0.29, 0, 0, Math.PI * 2);
+    ctx.fillStyle = color;
+    ctx.fill();
+    // stripes clipped to body
+    if (stripe) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.ellipse(0, 0, len * 0.5, len * 0.29, 0, 0, Math.PI * 2);
+      ctx.clip();
+      ctx.fillStyle = stripe;
+      ctx.fillRect(-len * 0.16, -len * 0.32, len * 0.09, len * 0.64);
+      ctx.fillRect(len * 0.02, -len * 0.32, len * 0.09, len * 0.64);
+      ctx.restore();
+    }
+    // pectoral fin
+    ctx.beginPath();
+    ctx.ellipse(len * 0.06, len * 0.12, len * 0.14, len * 0.07, 0.5, 0, Math.PI * 2);
+    ctx.fillStyle = accent;
+    ctx.fill();
+    // eye
+    ctx.beginPath();
+    ctx.arc(len * 0.3, -len * 0.05, Math.max(1.5, len * 0.055), 0, Math.PI * 2);
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(len * 0.31, -len * 0.05, Math.max(1, len * 0.028), 0, Math.PI * 2);
+    ctx.fillStyle = '#0b1f33';
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawDiver(ctx, x, y) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(-0.1);
+    // fins (behind)
+    ctx.save();
+    ctx.translate(112, -22); ctx.rotate(-0.2);
+    rr(ctx, 0, 0, 118, 20, 10); ctx.fillStyle = '#ffd60a'; ctx.fill();
+    ctx.restore();
+    ctx.save();
+    ctx.translate(112, 6); ctx.rotate(0.16);
+    rr(ctx, 0, 0, 118, 20, 10); ctx.fillStyle = '#ffcc00'; ctx.fill();
+    ctx.restore();
+    // tank
+    rr(ctx, 4, -50, 98, 32, 16); ctx.fillStyle = '#f5c518'; ctx.fill();
+    rr(ctx, 4, -50, 98, 10, 5); ctx.fillStyle = '#ffe082'; ctx.fill();
+    rr(ctx, -10, -44, 20, 16, 5); ctx.fillStyle = '#cfd8dc'; ctx.fill();
+    // legs / hips
+    rr(ctx, 40, -16, 96, 26, 13); ctx.fillStyle = '#101b30'; ctx.fill();
+    // torso
+    rr(ctx, -58, -34, 112, 62, 28); ctx.fillStyle = '#131f38'; ctx.fill();
+    rr(ctx, -40, -34, 10, 62, 5); ctx.fillStyle = '#f5c518'; ctx.fill();
+    rr(ctx, 8, -34, 10, 62, 5); ctx.fillStyle = '#f5c518'; ctx.fill();
+    // rear arm
+    ctx.beginPath(); ctx.moveTo(-36, 2); ctx.quadraticCurveTo(-66, 18, -96, 12);
+    ctx.strokeStyle = '#0d1729'; ctx.lineWidth = 16; ctx.lineCap = 'round'; ctx.stroke();
+    // camera housing
+    rr(ctx, -128, -16, 40, 34, 7); ctx.fillStyle = '#2b2d42'; ctx.fill();
+    ctx.beginPath(); ctx.arc(-108, 0, 10, 0, Math.PI * 2); ctx.fillStyle = '#7dd3fc'; ctx.fill();
+    ctx.beginPath(); ctx.arc(-111, -4, 3.5, 0, Math.PI * 2); ctx.fillStyle = 'rgba(255,255,255,.85)'; ctx.fill();
+    // front arm
+    ctx.beginPath(); ctx.moveTo(-34, -12); ctx.quadraticCurveTo(-66, -8, -92, -4);
+    ctx.strokeStyle = '#131f38'; ctx.lineWidth = 16; ctx.lineCap = 'round'; ctx.stroke();
+    // head
+    ctx.beginPath(); ctx.arc(-72, -20, 25, 0, Math.PI * 2); ctx.fillStyle = '#f1c27d'; ctx.fill();
+    // hood over the top of the head
+    ctx.beginPath(); ctx.arc(-72, -20, 26, Math.PI * 1.02, Math.PI * 1.92); ctx.lineTo(-72, -20); ctx.closePath(); ctx.fillStyle = '#131f38'; ctx.fill();
+    // mask
+    rr(ctx, -101, -35, 46, 26, 10); ctx.fillStyle = '#0b2a45'; ctx.fill();
+    rr(ctx, -101, -35, 46, 26, 10); ctx.strokeStyle = '#38bdf8'; ctx.lineWidth = 4; ctx.stroke();
+    rr(ctx, -95, -30, 14, 16, 5); ctx.fillStyle = 'rgba(186,230,253,.75)'; ctx.fill();
+    // snorkel
+    ctx.beginPath(); ctx.moveTo(-84, -38); ctx.quadraticCurveTo(-80, -66, -64, -70);
+    ctx.strokeStyle = '#ffd60a'; ctx.lineWidth = 6; ctx.lineCap = 'round'; ctx.stroke();
+    // regulator hose
+    ctx.beginPath(); ctx.moveTo(-60, -10); ctx.quadraticCurveTo(-34, 6, -8, -22);
+    ctx.strokeStyle = '#2b2d42'; ctx.lineWidth = 6; ctx.stroke();
+    ctx.restore();
+  }
+
+  function buildDemoPhoto() {
+    var W = 1280, H = 960;
+    var scene = document.createElement('canvas');
+    scene.width = W; scene.height = H;
+    var c = scene.getContext('2d');
+
+    // water background
+    var g = c.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, '#2fa6c9');
+    g.addColorStop(0.38, '#1a86b0');
+    g.addColorStop(0.72, '#0f5a86');
+    g.addColorStop(1, '#0a3b60');
+    c.fillStyle = g;
+    c.fillRect(0, 0, W, H);
+
+    // sun rays
+    c.save();
+    for (var i = 0; i < 7; i++) {
+      var ang = -0.62 + i * 0.21;
+      var spread = 0.05 + (i % 3) * 0.015;
+      var x1 = W * 0.5 + Math.tan(ang - spread) * H * 1.1;
+      var x2 = W * 0.5 + Math.tan(ang + spread) * H * 1.1;
+      var rg = c.createLinearGradient(W * 0.5, 0, (x1 + x2) / 2, H * 0.9);
+      rg.addColorStop(0, 'rgba(255,255,255,0.34)');
+      rg.addColorStop(1, 'rgba(255,255,255,0)');
+      c.fillStyle = rg;
+      c.beginPath();
+      c.moveTo(W * 0.5 - 30, -20);
+      c.lineTo(x1, H * 0.92);
+      c.lineTo(x2, H * 0.92);
+      c.lineTo(W * 0.5 + 30, -20);
+      c.closePath();
+      c.fill();
+    }
+    c.restore();
+
+    // surface shimmer
+    c.save();
+    c.strokeStyle = 'rgba(255,255,255,0.28)';
+    c.lineWidth = 5;
+    for (var s = 0; s < 5; s++) {
+      c.beginPath();
+      var yy = 26 + s * 14;
+      for (var sx = 0; sx <= W; sx += 40) {
+        var wy = yy + Math.sin(sx * 0.015 + s * 1.3) * 7;
+        if (sx === 0) c.moveTo(sx, wy); else c.lineTo(sx, wy);
+      }
+      c.stroke();
+    }
+    c.restore();
+
+    // distant reef silhouettes
+    c.fillStyle = 'rgba(10, 58, 92, 0.85)';
+    c.beginPath();
+    c.moveTo(0, 640);
+    c.bezierCurveTo(140, 560, 260, 600, 380, 590);
+    c.bezierCurveTo(520, 575, 610, 520, 720, 560);
+    c.bezierCurveTo(840, 600, 990, 545, 1130, 585);
+    c.bezierCurveTo(1210, 605, 1250, 610, 1280, 600);
+    c.lineTo(1280, 780); c.lineTo(0, 780); c.closePath();
+    c.fill();
+
+    // sandy seafloor
+    var sand = c.createLinearGradient(0, 700, 0, H);
+    sand.addColorStop(0, '#e6c98a');
+    sand.addColorStop(1, '#c39a5c');
+    c.fillStyle = sand;
+    c.beginPath();
+    c.moveTo(0, 780);
+    c.bezierCurveTo(220, 745, 430, 790, 640, 768);
+    c.bezierCurveTo(860, 745, 1080, 792, 1280, 760);
+    c.lineTo(1280, H); c.lineTo(0, H); c.closePath();
+    c.fill();
+    // sand ripples
+    c.save();
+    c.strokeStyle = 'rgba(160, 120, 70, 0.45)';
+    c.lineWidth = 4;
+    for (var r = 0; r < 5; r++) {
+      c.beginPath();
+      var ry = 812 + r * 30;
+      for (var rx = 0; rx <= W; rx += 30) {
+        var ryy = ry + Math.sin(rx * 0.012 + r * 1.1) * 9;
+        if (rx === 0) c.moveTo(rx, ryy); else c.lineTo(rx, ryy);
+      }
+      c.stroke();
+    }
+    c.restore();
+
+    // far rocks
+    c.fillStyle = '#1b4e6b';
+    c.beginPath(); c.ellipse(120, 770, 150, 78, -0.08, Math.PI, Math.PI * 2); c.fill();
+    c.beginPath(); c.ellipse(1180, 775, 170, 88, 0.06, Math.PI, Math.PI * 2); c.fill();
+    c.fillStyle = '#2a6484';
+    c.beginPath(); c.ellipse(560, 790, 120, 48, 0, Math.PI, Math.PI * 2); c.fill();
+
+    // ---------- corals ----------
+    // orange branching coral (left)
+    drawBranchCoral(c, 250, 790, 86, -Math.PI / 2 - 0.08, 20, 3, '#e8552f', '#ffb703');
+    drawBranchCoral(c, 380, 800, 66, -Math.PI / 2 + 0.25, 15, 3, '#f25c3a', '#ffd166');
+    // red/pink branching coral (right)
+    drawBranchCoral(c, 1010, 800, 88, -Math.PI / 2 + 0.05, 20, 3, '#d6335c', '#ff8fab');
+    // brain coral (center-left)
+    c.save();
+    c.fillStyle = '#f0616d';
+    c.beginPath(); c.ellipse(470, 822, 96, 58, 0, 0, Math.PI * 2); c.fill();
+    c.strokeStyle = 'rgba(170, 40, 60, 0.6)';
+    c.lineWidth = 5;
+    for (var b = 0; b < 4; b++) {
+      c.beginPath();
+      c.ellipse(470, 824, 86 - b * 18, 50 - b * 10, 0, Math.PI * 0.08, Math.PI * 1.1);
+      c.stroke();
+    }
+    c.restore();
+    // yellow tube coral cluster (center-right)
+    var tubes = [[700, 800, 34, 70], [738, 812, 30, 58], [664, 814, 28, 52], [770, 824, 26, 44]];
+    for (var t = 0; t < tubes.length; t++) {
+      var tx = tubes[t][0], ty = tubes[t][1], tw = tubes[t][2], th = tubes[t][3];
+      rr(c, tx, ty - th, tw, th, tw / 2); c.fillStyle = t % 2 ? '#f7b733' : '#ffcb47'; c.fill();
+      c.beginPath(); c.ellipse(tx + tw / 2, ty - th + 3, tw * 0.34, tw * 0.17, 0, 0, Math.PI * 2); c.fillStyle = '#a85d16'; c.fill();
+    }
+    // purple sea fan (far right)
+    drawBranchCoral(c, 1200, 800, 74, -Math.PI / 2 - 0.12, 11, 3, '#7b4fc9', '#c8a2f0');
+    // pink anemone (far left)
+    c.save();
+    c.strokeStyle = '#ff6fa3'; c.lineCap = 'round';
+    for (var a = 0; a < 12; a++) {
+      var aa = -Math.PI * 0.86 + a * (Math.PI * 0.72 / 11);
+      var lenA = 62 + (a % 3) * 12;
+      c.lineWidth = 9;
+      c.beginPath();
+      c.moveTo(132, 820);
+      c.quadraticCurveTo(132 + Math.cos(aa) * lenA * 0.6, 820 + Math.sin(aa) * lenA * 0.8 - 14, 132 + Math.cos(aa) * lenA, 820 + Math.sin(aa) * lenA);
+      c.stroke();
+      c.beginPath(); c.arc(132 + Math.cos(aa) * lenA, 820 + Math.sin(aa) * lenA, 7, 0, Math.PI * 2); c.fillStyle = '#ffd1e0'; c.fill();
+    }
+    c.restore();
+    // green seaweed
+    c.save();
+    c.strokeStyle = '#37b26c'; c.lineWidth = 12; c.lineCap = 'round';
+    for (var sw = 0; sw < 4; sw++) {
+      var bx = 600 + sw * 18;
+      c.beginPath(); c.moveTo(bx, 800); c.quadraticCurveTo(bx - 26 + sw * 14, 730, bx + 6 - sw * 10, 670 + (sw % 2) * 24); c.stroke();
+    }
+    c.restore();
+
+    // ---------- fish ----------
+    drawFish(c, 330, 430, 126, 1, '#ffd166', '#ff9f1c', '#1d2a3a');
+    drawFish(c, 520, 520, 92, 1, '#ff8c42', '#ffd166', null);
+    drawFish(c, 610, 360, 76, 1, '#ef476f', '#ffd166', null);
+    drawFish(c, 1060, 470, 110, -1, '#ffd166', '#ff7b00', '#203040');
+    drawFish(c, 1130, 615, 82, -1, '#ff5d8f', '#ffd166', null);
+
+    // ---------- diver ----------
+    drawDiver(c, 830, 400);
+    // bubbles from the diver rising
+    c.save();
+    var bubs = [[790, 330, 10], [770, 292, 14], [800, 250, 9], [760, 212, 17], [792, 168, 12], [752, 118, 8], [780, 84, 15]];
+    for (var bi = 0; bi < bubs.length; bi++) {
+      var bx2 = bubs[bi][0], by2 = bubs[bi][1], br = bubs[bi][2];
+      c.beginPath(); c.arc(bx2, by2, br, 0, Math.PI * 2);
+      c.fillStyle = 'rgba(255,255,255,0.20)'; c.fill();
+      c.strokeStyle = 'rgba(255,255,255,0.75)'; c.lineWidth = 2.5; c.stroke();
+      c.beginPath(); c.arc(bx2 - br * 0.3, by2 - br * 0.35, br * 0.22, 0, Math.PI * 2); c.fillStyle = 'rgba(255,255,255,0.9)'; c.fill();
+    }
+    c.restore();
+
+    // particles / plankton
+    for (var pi = 0; pi < 90; pi++) {
+      var px = (Math.sin(pi * 12.9898) * 43758.5453) % 1; px = Math.abs(px);
+      var py = (Math.sin(pi * 78.233) * 12543.21) % 1; py = Math.abs(py);
+      c.beginPath();
+      c.arc(px * W, py * H * 0.82, 1.5 + (pi % 3), 0, Math.PI * 2);
+      c.fillStyle = 'rgba(255,255,255,0.16)';
+      c.fill();
+    }
+
+    // ---------- apply the blue-green underwater cast ----------
+    var out = document.createElement('canvas');
+    out.width = W; out.height = H;
+    var o = out.getContext('2d', { willReadFrequently: true });
+    o.drawImage(scene, 0, 0);
+    var img = o.getImageData(0, 0, W, H);
+    var d = img.data;
+    for (var yy = 0; yy < H; yy++) {
+      var depth = yy / (H - 1);
+      var rK = 0.40 - 0.14 * depth;
+      var gK = 0.76 - 0.12 * depth;
+      var bK = 0.88 - 0.04 * depth;
+      var rAdd = 4;
+      var gAdd = 12 + 14 * depth;
+      var bAdd = 30 + 30 * depth;
+      for (var xx = 0; xx < W; xx++) {
+        var idx = (yy * W + xx) * 4;
+        d[idx] = clamp(d[idx] * rK + rAdd, 0, 255);
+        d[idx + 1] = clamp(d[idx + 1] * gK + gAdd, 0, 255);
+        d[idx + 2] = clamp(d[idx + 2] * bK + bAdd, 0, 255);
+      }
+    }
+    o.putImageData(img, 0, 0);
+    return out;
+  }
+
+  function loadSample() {
+    if (state.exporting) return;
+    try {
+      var sample = buildDemoPhoto();
+      setPhotoSource(sample, sample.width, sample.height, '샘플 사진');
+    } catch (e) {
+      showMediaError('샘플 사진을 만들지 못했어요. 기기의 WebGL을 확인해 주세요.');
+    }
+  }
+
+  /* ---------------------------------------------------------- watermark */
+  function wmDisplayText() {
+    var t = (state.watermarkText || '').trim();
+    return t || 'SCUBA HOLIC';
+  }
+
+  function drawMaskGlyph(ctx, x, y, s, stroke, accent) {
+    var u = s / 30;
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    rr(ctx, 3 * u, 3 * u, 24 * u, 15 * u, 7 * u);
+    ctx.lineWidth = Math.max(1.5, 2.3 * u);
+    ctx.strokeStyle = stroke;
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(10.3 * u, 10.5 * u, 3.1 * u, 0, Math.PI * 2);
+    ctx.lineWidth = Math.max(1.2, 2.0 * u);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(19.7 * u, 10.5 * u, 3.1 * u, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(5.5 * u, 23.6 * u);
+    ctx.bezierCurveTo(7.1 * u, 25 * u, 8.7 * u, 25 * u, 10.3 * u, 23.6 * u);
+    ctx.bezierCurveTo(11.9 * u, 22.2 * u, 13.5 * u, 22.2 * u, 15.1 * u, 23.6 * u);
+    ctx.bezierCurveTo(16.7 * u, 25 * u, 18.3 * u, 25 * u, 19.9 * u, 23.6 * u);
+    ctx.bezierCurveTo(21.5 * u, 22.2 * u, 23.1 * u, 22.2 * u, 24.5 * u, 23.3 * u);
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = Math.max(1.4, 2.2 * u);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawWatermark(ctx, W, H, text) {
+    text = (text || '').trim() || 'SCUBA HOLIC';
+    var fs = Math.max(14, Math.round(Math.min(W, H) * 0.042));
+    var markW = fs * 1.5;
+    var gap = fs * 0.36;
+    var margin = Math.round(Math.min(W, H) * 0.035);
+    ctx.save();
+    ctx.font = '800 ' + fs + 'px -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR", Arial, sans-serif';
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'left';
+    var tw = ctx.measureText(text).width;
+    var totalW = markW + gap + tw;
+    var x = Math.max(margin, W - margin - totalW);
+    var cy = H - margin - fs * 0.56;
+    var gy = cy - markW * (14 / 30);
+    var white = 'rgba(255, 255, 255, 0.96)';
+    var accent = 'rgba(125, 211, 252, 0.98)';
+    // soft shadow pass, then crisp pass
+    for (var pass = 0; pass < 2; pass++) {
+      if (pass === 0) {
+        ctx.shadowColor = 'rgba(2, 10, 20, 0.78)';
+        ctx.shadowBlur = fs * 0.42;
+        ctx.shadowOffsetY = Math.max(1, fs * 0.06);
+      } else {
+        ctx.shadowColor = 'transparent';
+        ctx.shadowBlur = 0;
+        ctx.shadowOffsetY = 0;
+      }
+      drawMaskGlyph(ctx, x, gy, markW, white, accent);
+      ctx.fillStyle = white;
+      ctx.fillText(text, x + markW + gap, cy + fs * 0.05);
+    }
+    ctx.restore();
+  }
+
+  function updateWatermarkPreview() {
+    var el = $('wmPreview');
+    if (!el) return;
+    $('wmText').textContent = wmDisplayText();
+    if (el.hidden) return;
+    var r = canvas.getBoundingClientRect();
+    var fs = clamp(Math.round((r.width || 360) * 0.034), 10, 26);
+    el.style.fontSize = fs + 'px';
+  }
+
+  function setWatermark(on) {
+    if (state.exporting) return;
+    state.watermarkOn = !!on;
+    $('wmNone').classList.toggle('is-active', !on);
+    $('wmNone').setAttribute('aria-checked', String(!on));
+    $('wmOn').classList.toggle('is-active', !!on);
+    $('wmOn').setAttribute('aria-checked', String(!!on));
+    $('wmCustom').hidden = !on;
+    $('wmHint').textContent = on ? wmDisplayText() + ' 표시' : '깔끔하게 없음';
+    $('wmPreview').hidden = !(on && state.mediaType);
+    updateWatermarkPreview();
+  }
+
+  function buildWatermarkLayer(w, h, text) {
+    var layer = document.createElement('canvas');
+    layer.width = w; layer.height = h;
+    drawWatermark(layer.getContext('2d'), w, h, text);
+    return layer;
+  }
+
+  /* ------------------------------------------------------ compare / split */
+  function updateSplitUI() {
+    var h = $('splitHandle');
+    h.style.left = (state.split * 100) + '%';
+    h.setAttribute('aria-valuenow', String(Math.round(state.split * 100)));
+    var has = !!state.mediaType;
+    stage.classList.toggle('mode-split', state.splitMode && has);
+    stage.classList.toggle('mode-result', !state.splitMode && has);
+    stage.classList.toggle('is-original', state.holdOriginal);
+    $('splitHandle').hidden = !(state.splitMode && has);
+    $('btnSplit').classList.toggle('is-active', state.splitMode);
+    $('btnResult').classList.toggle('is-active', !state.splitMode);
+    $('btnSplit').setAttribute('aria-pressed', state.splitMode ? 'true' : 'false');
+    $('btnResult').setAttribute('aria-pressed', state.splitMode ? 'false' : 'true');
+  }
+
+  var drag = { active: false, pointerId: null };
+
+  function splitFromClientX(clientX) {
+    var rect = canvas.getBoundingClientRect();
+    if (!rect.width) return state.split;
+    return clamp((clientX - rect.left) / rect.width, 0.02, 0.98);
+  }
+
+  function setHold(on) {
+    on = !!on;
+    if (state.holdOriginal === on) return;
+    state.holdOriginal = on;
+    $('btnHold').classList.toggle('is-holding', on);
+    $('origBadge').hidden = !on;
+    stage.classList.toggle('is-original', on);
+    requestRender();
+  }
+
+  /* ------------------------------------------------------- photo export */
+  function setStatus(el, text, cls) {
+    el.textContent = text || '';
+    el.classList.remove('is-ok', 'is-error');
+    if (cls) el.classList.add(cls);
+  }
+
+  function setExportBadge(text) {
+    var b = $('exportBadge');
+    b.textContent = text || '';
+    b.hidden = !text;
+  }
+
+  function setExportBusy(on, text) {
+    document.body.classList.toggle('is-exporting', !!on);
+    if (on) {
+      setExportBadge(text || '처리 중…');
+    } else if (!state.exporting) {
+      setExportBadge('');
+    }
+  }
+
+  function canvasToBlob(cv, type, quality) {
+    return new Promise(function (resolve) {
+      if (cv.toBlob) {
+        cv.toBlob(function (blob) { resolve(blob); }, type, quality);
+      } else {
+        try {
+          var dataUrl = cv.toDataURL(type, quality);
+          var bin = atob(dataUrl.split(',')[1]);
+          var len = bin.length;
+          var arr = new Uint8Array(len);
+          for (var i = 0; i < len; i++) arr[i] = bin.charCodeAt(i);
+          resolve(new Blob([arr], { type: type }));
+        } catch (e) { resolve(null); }
+      }
+    });
+  }
+
+  function triggerDownload(blob, filename) {
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.rel = 'noopener';
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(function () { try { a.remove(); } catch (e) {} }, 1000);
+    setTimeout(function () { try { URL.revokeObjectURL(url); } catch (e2) {} }, 60000);
+  }
+
+  function shareSupported() {
+    return typeof navigator.share === 'function' && typeof navigator.canShare === 'function';
+  }
+
+  function updateShareButton(btn) {
+    if (!btn) return;
+    btn.hidden = !shareSupported();
+  }
+
+  async function shareBlob(blob, filename, title) {
+    var file;
+    try { file = new File([blob], filename, { type: blob.type || 'application/octet-stream' }); }
+    catch (e) { return 'unsupported'; }
+    if (!shareSupported()) return 'unsupported';
+    var can = false;
+    try { can = navigator.canShare({ files: [file] }); } catch (e2) { can = false; }
+    if (!can) return 'unsupported';
+    try { await navigator.share({ files: [file], title: title || filename }); return 'shared'; }
+    catch (err) {
+      if (err && err.name === 'AbortError') return 'cancelled';
+      throw err;
+    }
+  }
+
+  async function composePhotoBlob() {
+    if (state.mediaType !== 'image' || !state.imgSource) return null;
+    var src = state.imgSource;
+    var maxDim = Math.min(4096, rendererKind === 'webgl' ? maxTexSize : 4096);
+    var sc = Math.min(1, maxDim / Math.max(state.sourceW, state.sourceH, 1));
+    var ew = Math.max(1, Math.round(state.sourceW * sc));
+    var eh = Math.max(1, Math.round(state.sourceH * sc));
+    var out = document.createElement('canvas');
+    out.width = ew; out.height = eh;
+    var octx = out.getContext('2d');
+    var prevW = state.previewW, prevH = state.previewH;
+
+    canvas.width = ew; canvas.height = eh;
+    if (rendererKind === 'webgl') {
+      var texSrc = state.textureSource;
+      if (Math.max(state.sourceW, state.sourceH) > maxTexSize) {
+        var rs = document.createElement('canvas');
+        rs.width = ew; rs.height = eh;
+        rs.getContext('2d').drawImage(src, 0, 0, ew, eh);
+        texSrc = rs;
+      }
+      uploadTexture(texSrc);
+      drawGL({ split: 0, showOriginal: 0 });
+      octx.drawImage(canvas, 0, 0);
+      canvas.width = prevW; canvas.height = prevH;
+      uploadTexture(state.textureSource);
+      renderInternal(false);
+    } else {
+      drawCPU({ split: 0, showOriginal: 0 });
+      octx.drawImage(canvas, 0, 0);
+      canvas.width = prevW; canvas.height = prevH;
+      renderInternal(false);
+    }
+    if (state.watermarkOn) drawWatermark(octx, ew, eh, state.watermarkText);
+    var blob = await canvasToBlob(out, 'image/jpeg', 0.92);
+    return { blob: blob, w: ew, h: eh };
+  }
+
+  async function doPhotoExport(action) {
+    if (state.mediaType !== 'image' || state.exporting) return;
+    state.exporting = true;
+    setExportBusy(true, '사진 보정 중…');
+    setStatus($('photoStatus'), '');
+    await nextFrame();
+    try {
+      var res = await composePhotoBlob();
+      if (!res || !res.blob) throw new Error('사진을 만들지 못했어요');
+      var filename = 'divecolor_' + nowStamp() + '.jpg';
+      if (action === 'share') {
+        var shared = await shareBlob(res.blob, filename, 'DiveColor 보정 사진');
+        if (shared === 'unsupported') {
+          setStatus($('photoStatus'), '이 브라우저는 공유 API를 지원하지 않아요. "고화질 사진 저장"을 눌러 주세요.', 'is-error');
+        } else if (shared === 'cancelled') {
+          setStatus($('photoStatus'), '공유를 취소했어요.', '');
+        } else {
+          setStatus($('photoStatus'), '사진첩에 저장하거나 공유할 수 있어요 · ' + res.w + '×' + res.h + ' JPG', 'is-ok');
+        }
+      } else {
+        triggerDownload(res.blob, filename);
+        setStatus($('photoStatus'), '고화질 사진을 저장했어요 · ' + res.w + '×' + res.h + ' JPG (' + fmtBytes(res.blob.size) + ')', 'is-ok');
+      }
+    } catch (e) {
+      setStatus($('photoStatus'), '사진을 내보내지 못했어요: ' + (e && e.message ? e.message : e), 'is-error');
+    } finally {
+      state.exporting = false;
+      setExportBusy(false);
+    }
+  }
+
+  /* ------------------------------------------------------- video export */
+  function isSafariLike() {
+    var ua = navigator.userAgent || '';
+    var iOS = /iP(hone|ad|od)/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    if (iOS || /Safari\//.test(ua)) return !/Chrome|Chromium|CriOS|FxiOS|Android|OPR|Edg\//.test(ua);
+    return false;
+  }
+
+  function recorderCandidates() {
+    if (typeof MediaRecorder === 'undefined') return [];
+    var mp4 = [
+      'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+      'video/mp4;codecs=avc1.4D401F,mp4a.40.2',
+      'video/mp4;codecs=avc1,mp4a.40.2',
+      'video/mp4'
+    ];
+    var webm = ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'];
+    var order = isSafariLike() ? mp4.concat(webm) : webm.concat(mp4);
+    var out = [];
+    for (var i = 0; i < order.length; i++) {
+      try { if (MediaRecorder.isTypeSupported(order[i])) out.push(order[i]); } catch (e) {}
+    }
+    return out;
+  }
+
+  function createRecorder(stream, bitrate) {
+    var list = recorderCandidates();
+    for (var i = 0; i < list.length; i++) {
+      try {
+        return { rec: new MediaRecorder(stream, { mimeType: list[i], videoBitsPerSecond: bitrate, audioBitsPerSecond: 128000 }), mime: list[i] };
+      } catch (e1) {
+        try { return { rec: new MediaRecorder(stream, { mimeType: list[i] }), mime: list[i] }; } catch (e2) {}
+      }
+    }
+    try { return { rec: new MediaRecorder(stream), mime: '' }; } catch (e3) { return null; }
+  }
+
+  function seekVideo(v, t) {
+    return new Promise(function (resolve) {
+      var done = false;
+      function finish() {
+        if (done) return;
+        done = true;
+        v.removeEventListener('seeked', finish);
+        resolve();
+      }
+      v.addEventListener('seeked', finish);
+      try { v.currentTime = t; } catch (e) { finish(); }
+      setTimeout(finish, 1500);
+    });
+  }
+
+  async function attachAudioToStream(v, stream) {
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return false;
+    try {
+      if (!audioGraph.ctx) {
+        audioGraph.ctx = new AC();
+        audioGraph.src = audioGraph.ctx.createMediaElementSource(v);
+        audioGraph.dest = audioGraph.ctx.createMediaStreamDestination();
+        audioGraph.src.connect(audioGraph.dest);
+        audioGraph.src.connect(audioGraph.ctx.destination);
+      }
+      if (audioGraph.ctx.state === 'suspended') {
+        try { await audioGraph.ctx.resume(); } catch (e) {}
+      }
+      var tracks = audioGraph.dest.stream.getAudioTracks();
+      if (tracks && tracks.length) {
+        stream.addTrack(tracks[0]);
+        return true;
+      }
+    } catch (err) {
+      console.warn('DiveColor: audio attach failed', err);
+    }
+    return false;
+  }
+
+  function setProgress(pct, dur, label, cur) {
+    pct = clamp(pct, 0, 100);
+    $('progressFill').style.width = pct.toFixed(1) + '%';
+    $('progressTrack').setAttribute('aria-valuenow', String(Math.round(pct)));
+    var txt;
+    if (label) txt = label + ' ' + Math.round(pct) + '%';
+    else txt = '내보내는 중… ' + Math.round(pct) + '%' + (dur ? ' · ' + fmtTime(cur || 0) + ' / ' + fmtTime(dur) : '');
+    $('progressText').textContent = txt;
+  }
+
+  function updateExportProgress() {
+    var v = state.videoEl;
+    if (!v) return;
+    var dur = v.duration || 0;
+    var t = Math.min(v.currentTime || 0, dur || 0);
+    var pct = dur > 0 ? clamp((t / dur) * 100, 0, 100) : 0;
+    if (v.ended) pct = 100;
+    setProgress(pct, dur, null, t);
+  }
+
+  function composeExportFrame() {
+    var cctx = state.composeCtx;
+    if (!cctx) return;
+    try { cctx.drawImage(canvas, 0, 0); } catch (e) { return; }
+    if (state.wmLayer) { try { cctx.drawImage(state.wmLayer, 0, 0); } catch (e2) {} }
+  }
+
+  function cleanupAfterVideoExport() {
+    var v = state.videoEl;
+    if (v) {
+      try { v.pause(); } catch (e) {}
+      try { v.muted = false; } catch (e2) {}
+      try { v.currentTime = 0; } catch (e3) {}
+    }
+    if (state.exportStream) {
+      try {
+        var vts = state.exportStream.getVideoTracks();
+        for (var i = 0; i < vts.length; i++) { try { vts[i].stop(); } catch (e4) {} }
+      } catch (e5) {}
+      state.exportStream = null;
+    }
+    state.recorder = null;
+    state.composeCanvas = null;
+    state.composeCtx = null;
+    state.wmLayer = null;
+    state.chunks = [];
+    state.exporting = false;
+    state.exportCancelled = false;
+    state.exportError = '';
+    $('progressPanel').hidden = true;
+    document.body.classList.remove('is-exporting');
+    setExportBadge('');
+    if (state.mediaType === 'video') {
+      canvas.width = state.previewW;
+      canvas.height = state.previewH;
+      state.lastVideoTime = -1;
+      state.needsRedraw = true;
+      updateVideoTimeUI();
+    }
+  }
+
+  function onRecorderStopped() {
+    var mime = state.recMime || (state.recorder && state.recorder.mimeType) || '';
+    var chunksLocal = state.chunks || [];
+    var cancelled = state.exportCancelled;
+    var err = state.exportError;
+    var duration = 0;
+    try { duration = state.videoEl && isFinite(state.videoEl.duration) ? state.videoEl.duration : 0; } catch (e) { duration = 0; }
+    var ew = state.exportW, eh = state.exportH;
+    cleanupAfterVideoExport();
+    if (cancelled) { setStatus($('videoStatus'), '내보내기를 취소했어요.', ''); return; }
+    if (err) { setStatus($('videoStatus'), '영상 내보내기에 실패했어요: ' + err, 'is-error'); return; }
+    var blobType = mime.split(';')[0] || 'video/webm';
+    var blob = new Blob(chunksLocal, { type: blobType });
+    if (!blob.size) {
+      setStatus($('videoStatus'), '내보낸 영상이 비어 있어요. 다시 시도해 주세요.', 'is-error');
+      return;
+    }
+    var ext = /mp4/i.test(mime) ? 'mp4' : 'webm';
+    var filename = 'divecolor_' + nowStamp() + '.' + ext;
+    state.exportResult = { blob: blob, filename: filename, mime: mime, size: blob.size, duration: duration, width: ew, height: eh };
+    $('videoResult').hidden = false;
+    updateShareButton($('btnVideoShare'));
+    setStatus($('videoStatus'), '영상 내보내기 완료! ' + ext.toUpperCase() + ' · ' + fmtBytes(blob.size) + ' · ' + fmtTime(duration) + ' · ' + ew + '×' + eh + ' — 아래에서 저장하거나 공유하세요.', 'is-ok');
+    $('videoResult').scrollIntoView({ block: 'nearest' });
+  }
+
+  function failVideoExport(msg) {
+    state.exportError = msg || '알 수 없는 오류';
+    var rec = state.recorder;
+    if (rec && rec.state !== 'inactive') {
+      try { rec.stop(); } catch (e) {}
+    } else {
+      state.recorder = null;
+      cleanupAfterVideoExport();
+      setStatus($('videoStatus'), state.exportError, 'is-error');
+    }
+  }
+
+  function cancelVideoExport() {
+    if (!state.exporting) return;
+    state.exportCancelled = true;
+    var v = state.videoEl;
+    if (v) { try { v.pause(); } catch (e) {} }
+    var rec = state.recorder;
+    if (rec && rec.state !== 'inactive') {
+      try { rec.stop(); } catch (e2) {}
+    } else {
+      cleanupAfterVideoExport();
+      setStatus($('videoStatus'), '내보내기를 취소했어요.', '');
+    }
+  }
+
+  async function startVideoExport() {
+    if (state.mediaType !== 'video' || state.exporting) return;
+    var v = state.videoEl;
+    if (!v) return;
+
+    setStatus($('videoStatus'), '');
+    state.exportResult = null;
+    $('videoResult').hidden = true;
+
+    if (typeof MediaRecorder === 'undefined' || typeof canvas.captureStream !== 'function') {
+      setStatus($('videoStatus'), '이 브라우저에서는 영상 내보내기를 지원하지 않아요. 사진 저장은 그대로 쓸 수 있어요.', 'is-error');
+      return;
+    }
+    if (!isFinite(v.duration) || v.duration <= 0) {
+      setStatus($('videoStatus'), '영상 길이를 확인할 수 없어 내보낼 수 없어요. 영상을 다시 불러와 주세요.', 'is-error');
+      return;
+    }
+
+    state.exporting = true;
+    state.exportCancelled = false;
+    state.exportError = '';
+    document.body.classList.add('is-exporting');
+    setExportBadge('영상 준비 중…');
+    $('progressPanel').hidden = false;
+    setProgress(0, v.duration, '준비 중…');
+    try { $('progressPanel').scrollIntoView({ block: 'nearest' }); } catch (e0) {}
+
+    // export resolution (cap 1920 for mobile memory safety)
+    var sc = Math.min(1, 1920 / Math.max(state.sourceW, state.sourceH, 1));
+    var ew = Math.max(2, Math.round(state.sourceW * sc));
+    var eh = Math.max(2, Math.round(state.sourceH * sc));
+    state.exportW = ew; state.exportH = eh;
+
+    try { v.pause(); } catch (e1) {}
+    if (v.currentTime > 0.01) {
+      await seekVideo(v, 0);
+    }
+
+    canvas.width = ew; canvas.height = eh;
+    var comp = document.createElement('canvas');
+    comp.width = ew; comp.height = eh;
+    var cctx = comp.getContext('2d');
+    state.composeCanvas = comp;
+    state.composeCtx = cctx;
+    state.wmLayer = state.watermarkOn ? buildWatermarkLayer(ew, eh, state.watermarkText) : null;
+
+    // first frame before the recorder starts
+    if (rendererKind === 'webgl') updateVideoTexture(v);
+    renderInternal(true);
+    composeExportFrame();
+
+    var stream;
+    try { stream = comp.captureStream(30); } catch (e2) { stream = null; }
+    if (!stream) { failVideoExport('이 브라우저에서는 영상 캡처를 지원하지 않아요.'); return; }
+    state.exportStream = stream;
+
+    var audioAttached = false;
+    try { audioAttached = await attachAudioToStream(v, stream); } catch (e3) { audioAttached = false; }
+    state.audioAttached = audioAttached;
+
+    var bitrate = Math.round(clamp(ew * eh * 30 * 0.09, 2500000, 14000000));
+    var created = createRecorder(stream, bitrate);
+    if (!created) { failVideoExport('이 브라우저에서 지원하는 영상 저장 형식이 없어요.'); return; }
+    var rec = created.rec;
+    state.recorder = rec;
+    state.recMime = created.mime || rec.mimeType || '';
+    state.chunks = [];
+    var chunksLocal = state.chunks;
+
+    rec.ondataavailable = function (e) { if (e.data && e.data.size > 0) chunksLocal.push(e.data); };
+    rec.onerror = function (ev) {
+      state.exportError = (ev && ev.error && ev.error.message) || '녹화 중 오류가 났어요';
+      try { if (rec.state !== 'inactive') rec.stop(); } catch (e4) {}
+    };
+    rec.onstop = onRecorderStopped;
+
+    try { rec.start(500); }
+    catch (e5) {
+      try { rec.start(); }
+      catch (e6) { failVideoExport('녹화를 시작하지 못했어요: ' + (e6 && e6.message ? e6.message : e6)); return; }
+    }
+
+    setExportBadge('영상 내보내는 중…');
+    try {
+      await v.play();
+    } catch (ePlay) {
+      try { v.muted = true; await v.play(); }
+      catch (ePlay2) { failVideoExport('영상 재생을 시작하지 못했어요. 다시 시도해 주세요.'); return; }
+    }
+  }
+
+  /* ------------------------------------------------------------- main loop */
+  function loop() {
+    requestAnimationFrame(loop);
+    if (!state.mediaType) return;
+    if (state.mediaType === 'video') {
+      var v = state.videoEl;
+      if (!v || v.readyState < 2) return;
+      if (state.exporting) {
+        if (rendererKind === 'webgl') updateVideoTexture(v);
+        renderInternal(true);
+        composeExportFrame();
+        updateExportProgress();
+      } else {
+        var t = v.currentTime;
+        if (t !== state.lastVideoTime || state.needsRedraw) {
+          state.lastVideoTime = t;
+          state.needsRedraw = false;
+          if (rendererKind === 'webgl') updateVideoTexture(v);
+          renderInternal(false);
+        }
+      }
+    }
+  }
+
+  /* ----------------------------------------------------------- export UI */
+  function updateExportUI() {
+    var has = !!state.mediaType;
+    $('exportHint').hidden = has;
+    $('photoExport').hidden = state.mediaType !== 'image';
+    $('videoExport').hidden = state.mediaType !== 'video';
+    if (state.mediaType === 'image') updateShareButton($('btnPhotoShare'));
+    if (state.mediaType === 'video') updateShareButton($('btnVideoShare'));
+  }
+
+  /* --------------------------------------------------------------- events */
+  function bindEvents() {
+    $('fileInput').addEventListener('change', onFileChosen);
+    $('btnSample').addEventListener('click', loadSample);
+
+    // preset chips
+    var chips = document.querySelectorAll('#presetRow .chip');
+    for (var i = 0; i < chips.length; i++) {
+      (function (chip) {
+        chip.addEventListener('click', function () {
+          if (state.exporting) return;
+          if (!state.mediaType) {
+            // allow choosing a preset before loading: remember for later
+            loadSample();
+            setTimeout(function () { applyPreset(chip.getAttribute('data-preset')); }, 0);
+            return;
+          }
+          applyPreset(chip.getAttribute('data-preset'));
+        });
+      })(chips[i]);
+    }
+
+    $('adjustToggle').addEventListener('click', function () {
+      var open = $('adjustToggle').getAttribute('aria-expanded') !== 'false';
+      $('adjustToggle').setAttribute('aria-expanded', open ? 'false' : 'true');
+      $('adjustBody').hidden = open;
+    });
+    $('btnReanalyze').addEventListener('click', function () {
+      if (state.exporting || !state.mediaType) return;
+      applyPreset('auto');
+    });
+    $('btnResetAdjust').addEventListener('click', function () {
+      if (state.exporting || !state.mediaType) return;
+      applyPreset(state.basePreset || 'auto');
+    });
+
+    // watermark
+    $('wmNone').addEventListener('click', function () { setWatermark(false); });
+    $('wmOn').addEventListener('click', function () { setWatermark(true); });
+    $('wmInput').addEventListener('input', function () {
+      var inp = $('wmInput');
+      state.watermarkText = inp.value;
+      $('wmHint').textContent = state.watermarkOn ? wmDisplayText() + ' 표시' : '깔끔하게 없음';
+      updateWatermarkPreview();
+    });
+
+    // compare mode
+    $('btnSplit').addEventListener('click', function () {
+      if (state.exporting) return;
+      state.splitMode = true;
+      updateSplitUI();
+      requestRender();
+    });
+    $('btnResult').addEventListener('click', function () {
+      if (state.exporting) return;
+      state.splitMode = false;
+      updateSplitUI();
+      requestRender();
+    });
+
+    // hold to view original
+    var holdBtn = $('btnHold');
+    holdBtn.addEventListener('pointerdown', function (ev) {
+      if (state.exporting || !state.mediaType) return;
+      ev.preventDefault();
+      try { holdBtn.setPointerCapture(ev.pointerId); } catch (e) {}
+      setHold(true);
+    });
+    holdBtn.addEventListener('pointerup', function () { setHold(false); });
+    holdBtn.addEventListener('pointercancel', function () { setHold(false); });
+    holdBtn.addEventListener('lostpointercapture', function () { setHold(false); });
+    holdBtn.addEventListener('contextmenu', function (ev) { ev.preventDefault(); });
+    holdBtn.addEventListener('keydown', function (ev) {
+      if (ev.key === ' ' || ev.key === 'Enter') { ev.preventDefault(); setHold(true); }
+    });
+    holdBtn.addEventListener('keyup', function (ev) {
+      if (ev.key === ' ' || ev.key === 'Enter') { setHold(false); }
+    });
+    holdBtn.addEventListener('blur', function () { setHold(false); });
+
+    // split divider dragging (whole stage acts as a track in split mode)
+    stage.addEventListener('pointerdown', function (ev) {
+      if (!state.mediaType || !state.splitMode || state.exporting) return;
+      if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+      drag.active = true;
+      drag.pointerId = ev.pointerId;
+      try { stage.setPointerCapture(ev.pointerId); } catch (e) {}
+      state.split = splitFromClientX(ev.clientX);
+      updateSplitUI();
+      requestRender();
+      ev.preventDefault();
+    });
+    stage.addEventListener('pointermove', function (ev) {
+      if (!drag.active || ev.pointerId !== drag.pointerId) return;
+      state.split = splitFromClientX(ev.clientX);
+      updateSplitUI();
+      requestRender();
+      ev.preventDefault();
+    });
+    function endDrag(ev) {
+      if (!drag.active) return;
+      if (ev && ev.pointerId !== undefined && ev.pointerId !== drag.pointerId) return;
+      drag.active = false;
+    }
+    stage.addEventListener('pointerup', endDrag);
+    stage.addEventListener('pointercancel', endDrag);
+    stage.addEventListener('lostpointercapture', function () { drag.active = false; });
+
+    $('splitHandle').addEventListener('keydown', function (ev) {
+      if (!state.mediaType || !state.splitMode) return;
+      if (ev.key === 'ArrowLeft') { state.split = clamp(state.split - 0.03, 0.02, 0.98); updateSplitUI(); requestRender(); ev.preventDefault(); }
+      else if (ev.key === 'ArrowRight') { state.split = clamp(state.split + 0.03, 0.02, 0.98); updateSplitUI(); requestRender(); ev.preventDefault(); }
+    });
+
+    // video bar
+    $('btnPlay').addEventListener('click', function () {
+      var v = state.videoEl;
+      if (!v || state.exporting) return;
+      if (audioGraph.ctx && audioGraph.ctx.state === 'suspended') { try { audioGraph.ctx.resume(); } catch (e) {} }
+      if (v.paused) {
+        if (v.ended) { try { v.currentTime = 0; } catch (e2) {} }
+        var pr = v.play();
+        if (pr && pr.catch) pr.catch(function () { /* ignore */ });
+      } else {
+        v.pause();
+      }
+    });
+    var seek = $('videoSeek');
+    seek.addEventListener('pointerdown', function () { state.seekDragging = true; });
+    seek.addEventListener('touchstart', function () { state.seekDragging = true; }, { passive: true });
+    seek.addEventListener('input', function () {
+      var v = state.videoEl;
+      if (!v || !isFinite(v.duration) || state.exporting) return;
+      var t = (parseFloat(seek.value) / 1000) * v.duration;
+      try { v.currentTime = t; } catch (e) {}
+      $('videoTime').textContent = fmtTime(t) + ' / ' + fmtTime(v.duration);
+      seek.style.setProperty('--p', (parseFloat(seek.value) / 10).toFixed(1) + '%');
+      state.needsRedraw = true;
+    });
+    function endSeekDrag() { state.seekDragging = false; }
+    seek.addEventListener('pointerup', endSeekDrag);
+    seek.addEventListener('pointercancel', endSeekDrag);
+    seek.addEventListener('change', endSeekDrag);
+    seek.addEventListener('touchend', endSeekDrag);
+    seek.addEventListener('blur', endSeekDrag);
+
+    // export buttons
+    $('btnPhotoSave').addEventListener('click', function () { doPhotoExport('download'); });
+    $('btnPhotoShare').addEventListener('click', function () { doPhotoExport('share'); });
+    $('btnVideoExport').addEventListener('click', function () { startVideoExport(); });
+    $('btnCancelExport').addEventListener('click', cancelVideoExport);
+    $('btnVideoSave').addEventListener('click', function () {
+      var r = state.exportResult;
+      if (!r) return;
+      triggerDownload(r.blob, r.filename);
+      setStatus($('videoStatus'), '영상 파일을 저장했어요 · ' + r.filename + ' (' + fmtBytes(r.size) + ')', 'is-ok');
+    });
+    $('btnVideoShare').addEventListener('click', async function () {
+      var r = state.exportResult;
+      if (!r) return;
+      try {
+        var shared = await shareBlob(r.blob, r.filename, 'DiveColor 보정 영상');
+        if (shared === 'unsupported') setStatus($('videoStatus'), '이 브라우저는 공유 API를 지원하지 않아요. "영상 저장"을 눌러 주세요.', 'is-error');
+        else if (shared === 'cancelled') setStatus($('videoStatus'), '공유를 취소했어요.', '');
+        else setStatus($('videoStatus'), '공유 창을 열었어요.', 'is-ok');
+      } catch (e) {
+        setStatus($('videoStatus'), '공유하지 못했어요: ' + (e && e.message ? e.message : e), 'is-error');
+      }
+    });
+
+    // resume audio graph after a user gesture (iOS policy)
+    document.addEventListener('pointerdown', function () {
+      if (audioGraph.ctx && audioGraph.ctx.state === 'suspended') {
+        try { audioGraph.ctx.resume(); } catch (e) {}
+      }
+    }, true);
+
+    // keep the DOM watermark proportional to the displayed canvas
+    var resizeTimer = 0;
+    window.addEventListener('resize', function () {
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(updateWatermarkPreview, 100);
+    });
+    window.addEventListener('orientationchange', function () {
+      setTimeout(updateWatermarkPreview, 250);
+    });
+  }
+
+  /* ------------------------------------------------------------ debug API */
+  function avgBytes(px) {
+    var sr = 0, sg = 0, sb = 0, n = px.length / 4;
+    for (var i = 0; i < px.length; i += 4) { sr += px[i]; sg += px[i + 1]; sb += px[i + 2]; }
+    var r = sr / n, g = sg / n, b = sb / n;
+    return { r: +r.toFixed(2), g: +g.toFixed(2), b: +b.toFixed(2), lum: +(0.2126 * r + 0.7152 * g + 0.0722 * b).toFixed(2) };
+  }
+
+  function canvasAverages(forceOpts) {
+    if (!state.mediaType) return null;
+    var w = canvas.width, h = canvas.height;
+    if (rendererKind === 'webgl') {
+      if (state.mediaType === 'video') updateVideoTexture(state.videoEl);
+      drawGL(forceOpts || null);
+      var px = new Uint8Array(w * h * 4);
+      gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, px);
+      var res = avgBytes(px);
+      if (forceOpts) requestRender();
+      return res;
+    }
+    drawCPU(forceOpts || null);
+    try {
+      var img = ctx2d.getImageData(0, 0, w, h);
+      var res2 = avgBytes(img.data);
+      if (forceOpts) requestRender();
+      return res2;
+    } catch (e) { return null; }
+  }
+
+  function exposeDebug() {
+    window.__divecolor = {
+      version: '1.0.0',
+      getState: function () {
+        return {
+          mediaType: state.mediaType, mediaName: state.mediaName,
+          sourceW: state.sourceW, sourceH: state.sourceH,
+          previewW: state.previewW, previewH: state.previewH,
+          canvasW: canvas ? canvas.width : 0, canvasH: canvas ? canvas.height : 0,
+          preset: state.preset, basePreset: state.basePreset, isCustom: state.isCustom,
+          params: cloneParams(state.params), analysis: state.analysis,
+          split: state.split, splitMode: state.splitMode, holdOriginal: state.holdOriginal,
+          watermarkOn: state.watermarkOn, watermarkText: state.watermarkText,
+          exporting: state.exporting, renderer: rendererKind, maxTexSize: maxTexSize,
+          audioAttached: state.audioAttached,
+          exportResult: state.exportResult ? {
+            filename: state.exportResult.filename, size: state.exportResult.size,
+            mime: state.exportResult.mime, duration: state.exportResult.duration,
+            width: state.exportResult.width, height: state.exportResult.height
+          } : null,
+          videoTime: state.videoEl ? state.videoEl.currentTime : null,
+          videoDuration: state.videoEl ? state.videoEl.duration : null,
+          videoPaused: state.videoEl ? state.videoEl.paused : null
+        };
+      },
+      averages: canvasAverages,
+      wmDisplayText: wmDisplayText,
+      applyPreset: applyPreset,
+      shareSupported: shareSupported
+    };
+  }
+
+  /* ----------------------------------------------------------------- init */
+  function init() {
+    initRenderer();
+    buildSliders();
+    state.params = cloneParams(PRESETS.deep);
+    syncSlidersFromParams();
+    setWatermark(false);
+    showMediaUI(false);
+    updatePresetUI();
+    updatePresetLabel();
+    updateExportUI();
+    bindEvents();
+    exposeDebug();
+    requestAnimationFrame(loop);
+
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', function () {
+        navigator.serviceWorker.register('./sw.js', { scope: './' }).catch(function (e) {
+          console.warn('DiveColor: service worker registration failed', e);
+        });
+      });
+    }
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+  } else {
+    init();
+  }
+})();
