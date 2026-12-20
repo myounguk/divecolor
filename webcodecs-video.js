@@ -125,6 +125,7 @@
     this._stream = [];        // VideoFrames decoded ahead while playing
     this._listeners = {};
 
+    this._iterating = false;  // offscreen sequential decode (offline VideoEncoder export) in progress
     this._playToken = 0;
     this._raf = 0;
     this._clockBase = 0;
@@ -547,6 +548,164 @@
     this._mp4 = null;
     this._hasFrame = false;
     this._listeners = {};
+  };
+
+  /* ------------------------------------------ sequential frame iteration
+   * v7 offline export support: decode every sample in presentation order with
+   * a dedicated VideoDecoder (the playback decoder is left untouched) and hand
+   * the frames to onFrame() one at a time. Chunks are fed with a small lookahead
+   * window and outputs are keyed by presentation timestamp, so B-frame reorders
+   * are emitted in the right order while iOS memory stays bounded.
+   *
+   *   onFrame(frameSource, timestampUs, durationUs, index, total)  (may return a Promise)
+   *   shouldCancel()                                               polled before every frame
+   *
+   * Each VideoFrame is drawn onto the reusable frameSource canvas and closed as
+   * soon as onFrame() resolves. Resolves with { frames, total, cancelled }. */
+  WCVideo.prototype.iterateFrames = function (onFrame, shouldCancel) {
+    var self = this;
+    var US = 1000000;
+    if (this._disposed || !this._samples || !this._samples.length) {
+      return Promise.reject(new Error('video is not ready'));
+    }
+    if (typeof onFrame !== 'function') return Promise.reject(new Error('onFrame is required'));
+    if (this._iterating) return Promise.reject(new Error('frame iteration already in progress'));
+    this._iterating = true;
+
+    var cancelFn = typeof shouldCancel === 'function' ? shouldCancel : function () { return false; };
+    var samples = this._samples;
+    var total = samples.length;
+
+    // Presentation order (cts ascending), each with its own duration.
+    // MP4Box keeps the container's edit-list/start offset in cts (e.g. the
+    // iPhone .MOV first frame starts at 0.0667s), so timestamps are normalised
+    // to start at 0 — muxers (mp4-muxer) require the first frame at timestamp 0.
+    var pts = [];
+    for (var i = 0; i < total; i++) {
+      var s = samples[i];
+      var ts = Math.round(s.cts / s.timescale * US);
+      var du = Math.round(s.duration / s.timescale * US);
+      if (!(du > 0)) du = Math.round(self._frameDur * US);
+      pts.push({ raw: ts, ts: ts, dur: du });
+    }
+    pts.sort(function (a, b) { return a.raw - b.raw; });
+    var baseTs = pts.length ? pts[0].raw : 0;
+    if (baseTs !== 0) {
+      for (var pi = 0; pi < pts.length; pi++) pts[pi].ts = pts[pi].raw - baseTs;
+    }
+
+    var fed = 0;
+    var out = 0;
+    var cancelled = false;
+    var frameMap = {};       // timestamp string -> decoded VideoFrame waiting to be shown
+    var decErr = null;
+    var wake = null;
+    var flushed = false;
+    var LOOKAHEAD = 12;      // samples fed ahead of the one being handed out
+
+    function notify() { if (wake) { var w = wake; wake = null; w(); } }
+
+    var dec;
+    try {
+      dec = new global.VideoDecoder({
+        output: function (frame) {
+          var key = String(frame.timestamp);
+          if (frameMap[key]) { try { frameMap[key].close(); } catch (e0) {} }
+          frameMap[key] = frame;
+          notify();
+        },
+        error: function (err) { decErr = err || new Error('decoder error'); notify(); }
+      });
+      dec.configure(this._config);
+    } catch (eCfg) {
+      this._iterating = false;
+      return Promise.reject(eCfg || new Error('decoder unavailable'));
+    }
+
+    function waitOutput(ms) {
+      return new Promise(function (resolve) {
+        var done = false;
+        function fin() { if (done) return; done = true; if (wake === fin) wake = null; resolve(); }
+        wake = fin;
+        setTimeout(fin, ms || 60);
+      });
+    }
+
+    function closeRemaining() {
+      for (var k in frameMap) {
+        if (Object.prototype.hasOwnProperty.call(frameMap, k)) {
+          try { frameMap[k].close(); } catch (eCl) {}
+        }
+      }
+      frameMap = {};
+    }
+
+    function step() {
+      if (decErr) return Promise.reject(decErr);
+      if (cancelFn() || self._disposed) { cancelled = true; return Promise.resolve(); }
+      if (out >= total) return Promise.resolve();
+
+      // Feed ahead only a small window so iOS memory stays low
+      while (fed < total && (fed - out) < LOOKAHEAD && dec.decodeQueueSize < 4) {
+        try { self._feed(dec, samples[fed]); } catch (eFeed) { return Promise.reject(eFeed); }
+        fed++;
+      }
+
+      var want = pts[out];
+      var key = String(want.raw);
+      var frame = frameMap[key];
+      if (frame) {
+        delete frameMap[key];
+        var idx = out;
+        out++;
+        self._drawFrame(frame);
+        var res;
+        try {
+          res = onFrame(self._frameCanvas, want.ts, want.dur, idx, total);
+        } catch (eCb) {
+          try { frame.close(); } catch (eCl2) {}
+          return Promise.reject(eCb);
+        }
+        return Promise.resolve(res).then(function () {
+          try { frame.close(); } catch (eCl3) {}
+          if (decErr) return Promise.reject(decErr);
+          if (cancelFn() || self._disposed) { cancelled = true; return Promise.resolve(); }
+          return step();
+        }, function (errCb) {
+          try { frame.close(); } catch (eCl4) {}
+          throw errCb;
+        });
+      }
+
+      if (fed >= total) {
+        if (!flushed) {
+          flushed = true;
+          var fl;
+          try { fl = dec.flush(); } catch (eFl) { return Promise.reject(eFl); }
+          return Promise.resolve(fl).then(function () {
+            if (decErr) return Promise.reject(decErr);
+            return step();
+          }, function (errFl) { return Promise.reject(errFl); });
+        }
+        return Promise.reject(new Error('decoder did not output frame ' + out));
+      }
+      return waitOutput(60).then(step);
+    }
+
+    function cleanup() {
+      try { if (dec && dec.state !== 'closed') dec.close(); } catch (eClose) {}
+      closeRemaining();
+      self._iterating = false;
+    }
+
+    return step().then(function () {
+      cleanup();
+      return { frames: out, total: total, cancelled: cancelled };
+    }, function (err) {
+      cleanup();
+      if (cancelled) return { frames: out, total: total, cancelled: true };
+      throw err;
+    });
   };
 
   /* ------------------------------------------------- create(file, onStatus) */

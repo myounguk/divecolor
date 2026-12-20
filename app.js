@@ -97,6 +97,9 @@
     recMime: '',
     chunks: [],
     audioAttached: false,
+    exportMode: '',            // '' | 'recorder' | 'encoder' (v7 offline frame-by-frame VideoEncoder + mp4-muxer)
+    exportEncoder: null,
+    exportInfo: null,          // last offline encoder export details (engine, codec, frames, size)
     lastVideoTime: -1,
     needsRedraw: false,
     seekDragging: false,
@@ -2188,6 +2191,8 @@
     state.composeCtx = null;
     state.wmLayer = null;
     state.chunks = [];
+    state.exportMode = '';
+    state.exportEncoder = null;
     state.exporting = false;
     state.exportCancelled = false;
     state.exportError = '';
@@ -2247,6 +2252,12 @@
     if (!state.exporting) return;
     state.exportCancelled = true;
     var v = state.videoEl;
+    if (state.exportMode === 'encoder') {
+      // v7 offline encoder: the export loop stops at the next frame boundary,
+      // closes VideoEncoder and resets the UI itself.
+      if (v) { try { v.pause(); } catch (eE) {} }
+      return;
+    }
     if (v) { try { v.pause(); } catch (e) {} }
     var rec = state.recorder;
     if (rec && rec.state !== 'inactive') {
@@ -2255,6 +2266,242 @@
       cleanupAfterVideoExport();
       setStatus($('videoStatus'), '내보내기를 취소했어요.', '');
     }
+  }
+
+  /* ------------------------------------------- v7 offline encoder export
+   * Frame-by-frame WebCodecs VideoEncoder + self-hosted mp4-muxer:
+   *  - WebCodecs .MOV engine: WCVideo.iterateFrames() decodes every sample in
+   *    presentation order with its own VideoDecoder;
+   *  - <video> engine: seek currentTime at 30 fps steps and await 'seeked'.
+   * Each frame is color-corrected on the export canvas, wrapped in a VideoFrame
+   * and encoded one at a time (never real-time captureStream), so nothing is
+   * dropped or stuttered on iPhone. Output is a clean H.264 .mp4 with fastStart.
+   * MediaRecorder remains the fallback only when VideoEncoder/mp4-muxer is
+   * unavailable or no H.264 config is supported. */
+  var ENCODER_CODECS = ['avc1.4d002a', 'avc1.42001f', 'avc1.42E01E', 'avc1.640028'];
+  var EXPORT_FPS = 30;
+
+  function encoderExportSupported() {
+    return typeof VideoEncoder !== 'undefined' && typeof VideoFrame !== 'undefined' &&
+      typeof Mp4Muxer !== 'undefined' && !!Mp4Muxer &&
+      typeof Mp4Muxer.Muxer === 'function' && typeof Mp4Muxer.ArrayBufferTarget === 'function';
+  }
+
+  async function pickEncoderConfig(width, height) {
+    if (!encoderExportSupported()) return null;
+    var bitrate = Math.round(clamp(width * height * EXPORT_FPS * 0.09, 2500000, 14000000));
+    var hws = ['prefer-hardware', 'no-preference'];
+    for (var h = 0; h < hws.length; h++) {
+      for (var i = 0; i < ENCODER_CODECS.length; i++) {
+        var cfg = {
+          codec: ENCODER_CODECS[i],
+          width: width,
+          height: height,
+          bitrate: bitrate,
+          framerate: EXPORT_FPS,
+          hardwareAcceleration: hws[h],
+          avc: { format: 'avc' }
+        };
+        try {
+          var res = await VideoEncoder.isConfigSupported(cfg);
+          if (res && res.supported) return cfg;
+        } catch (e) { /* try the next codec / acceleration mode */ }
+      }
+    }
+    return null;
+  }
+
+  function yieldUI() {
+    return new Promise(function (resolve) {
+      var done = false;
+      function fin() { if (done) return; done = true; resolve(); }
+      try { requestAnimationFrame(fin); } catch (e) { fin(); }
+      setTimeout(fin, 80);
+    });
+  }
+
+  function seekElementFrame(v, t) {
+    return new Promise(function (resolve) {
+      if (Math.abs((v.currentTime || 0) - t) < 1e-4 && v.readyState >= 2) { resolve(); return; }
+      var done = false;
+      function finish() {
+        if (done) return;
+        done = true;
+        v.removeEventListener('seeked', finish);
+        resolve();
+      }
+      v.addEventListener('seeked', finish);
+      try { v.currentTime = t; } catch (e) { finish(); return; }
+      setTimeout(finish, 1200);
+    });
+  }
+
+  /* Returns true when the offline encoder handled the export (success, cancel or
+   * error). Returns false only when no H.264 encoder config is available so the
+   * caller can fall back to MediaRecorder. */
+  async function exportVideoWithEncoder(v) {
+    if (!encoderExportSupported()) return false;
+    var ew = state.exportW, eh = state.exportH;
+    state.exportMode = 'encoder';
+    var cfg = await pickEncoderConfig(ew, eh);
+    if (!cfg) { state.exportMode = ''; return false; }
+    if (state.exportCancelled) {
+      state.exportMode = '';
+      cleanupAfterVideoExport();
+      setStatus($('videoStatus'), '내보내기를 취소했어요.', '');
+      return true;
+    }
+
+    setExportBadge('영상 내보내는 중…');
+    canvas.width = ew; canvas.height = eh;
+    var comp = document.createElement('canvas');
+    comp.width = ew; comp.height = eh;
+    var cctx = comp.getContext('2d');
+    state.composeCanvas = comp;
+    state.composeCtx = cctx;
+    state.wmLayer = state.watermarkOn ? buildWatermarkLayer(ew, eh, state.watermarkText) : null;
+
+    var muxer = null;
+    var encoder = null;
+    var encErr = null;
+    try {
+      muxer = new Mp4Muxer.Muxer({
+        target: new Mp4Muxer.ArrayBufferTarget(),
+        video: { codec: 'avc', width: ew, height: eh },
+        fastStart: 'in-memory'
+      });
+      encoder = new VideoEncoder({
+        output: function (chunk, meta) {
+          try { muxer.addVideoChunk(chunk, meta); }
+          catch (eOut) { encErr = encErr || eOut; }
+        },
+        error: function (eEnc) { encErr = encErr || eEnc || new Error('VideoEncoder error'); }
+      });
+      encoder.configure(cfg);
+    } catch (eMake) {
+      try { if (encoder && encoder.state !== 'closed') encoder.close(); } catch (eClose0) {}
+      // Let the legacy MediaRecorder path try instead.
+      state.composeCanvas = null;
+      state.composeCtx = null;
+      state.wmLayer = null;
+      state.exportMode = '';
+      state.exportEncoder = null;
+      canvas.width = state.previewW;
+      canvas.height = state.previewH;
+      return false;
+    }
+    state.exportEncoder = encoder;
+    state.exportInfo = {
+      engine: state.videoEngine || (v.isWebCodecs ? 'webcodecs' : 'element'),
+      mode: 'encoder', codec: cfg.codec, hardwareAcceleration: cfg.hardwareAcceleration,
+      width: ew, height: eh, frames: 0
+    };
+
+    var duration = isFinite(v.duration) ? v.duration : 0;
+    function shouldStop() { return state.exportCancelled || !!encErr || state.videoEl !== v; }
+
+    async function encodeFrame(tsUs, durUs, index, totalFrames) {
+      if (shouldStop()) return;
+      if (rendererKind === 'webgl') updateVideoTexture(v);
+      renderInternal(true);
+      composeExportFrame();
+      var vf = new VideoFrame(comp, { timestamp: tsUs, duration: durUs });
+      try {
+        encoder.encode(vf, { keyFrame: index % EXPORT_FPS === 0 });
+      } finally {
+        try { vf.close(); } catch (eCl) {}
+      }
+      // Backpressure: never let the encoder queue grow large on mobile.
+      while (encoder.encodeQueueSize > 4 && !shouldStop()) {
+        await new Promise(function (r) { setTimeout(r, 4); });
+      }
+      setProgress(((index + 1) / totalFrames) * 100, duration, null, Math.min((index + 1) / EXPORT_FPS, duration));
+      await yieldUI();
+    }
+
+    try {
+      if (v.isWebCodecs && typeof v.iterateFrames === 'function') {
+        var iterRes = await v.iterateFrames(async function (src, tsUs, durUs, index, totalFrames) {
+          await encodeFrame(tsUs, durUs, index, totalFrames);
+        }, shouldStop);
+        state.exportInfo.frames = iterRes.frames;
+        state.exportInfo.total = iterRes.total;
+      } else {
+        var total = Math.max(1, Math.round((v.duration || 0) * EXPORT_FPS));
+        state.exportInfo.frames = total;
+        state.exportInfo.total = total;
+        var lastT = Math.max(0, (v.duration || 0) - 0.001);
+        for (var i = 0; i < total; i++) {
+          if (shouldStop()) break;
+          var t = Math.min(i / EXPORT_FPS, lastT);
+          await seekElementFrame(v, t);
+          if (shouldStop()) break;
+          var tsUs = Math.round(i * 1000000 / EXPORT_FPS);
+          var durUs = Math.round((i + 1) * 1000000 / EXPORT_FPS) - tsUs;
+          await encodeFrame(tsUs, durUs, i, total);
+        }
+      }
+    } catch (eIter) {
+      if (!state.exportCancelled && state.videoEl === v) encErr = encErr || eIter;
+    }
+
+    if (state.exportCancelled) {
+      try { if (encoder.state !== 'closed') encoder.close(); } catch (eC1) {}
+      state.exportEncoder = null;
+      state.exportError = '';
+      cleanupAfterVideoExport();
+      setStatus($('videoStatus'), '내보내기를 취소했어요.', '');
+      return true;
+    }
+    if (encErr) {
+      try { if (encoder.state !== 'closed') encoder.close(); } catch (eC2) {}
+      state.exportEncoder = null;
+      var emsg = '영상 내보내기에 실패했어요: ' + (encErr && encErr.message ? encErr.message : encErr);
+      cleanupAfterVideoExport();
+      setStatus($('videoStatus'), emsg, 'is-error');
+      setBanner(emsg, 'is-error');
+      return true;
+    }
+
+    setExportBadge('영상 마무리 중…');
+    setProgress(100, duration, '마무리 중…');
+    var muxErr = null;
+    try {
+      await encoder.flush();
+      if (encoder.state !== 'closed') encoder.close();
+      muxer.finalize();
+    } catch (eFin) {
+      muxErr = eFin;
+      try { if (encoder.state !== 'closed') encoder.close(); } catch (eC3) {}
+    }
+    state.exportEncoder = null;
+    if (muxErr) {
+      var fmsg = '영상 파일을 마무리하지 못했어요: ' + (muxErr && muxErr.message ? muxErr.message : muxErr);
+      cleanupAfterVideoExport();
+      setStatus($('videoStatus'), fmsg, 'is-error');
+      setBanner(fmsg, 'is-error');
+      return true;
+    }
+
+    var outBuf = muxer.target.buffer;
+    var blob = new Blob([outBuf], { type: 'video/mp4' });
+    var info = state.exportInfo;
+    cleanupAfterVideoExport();
+    if (!blob.size) {
+      setStatus($('videoStatus'), '내보낸 영상이 비어 있어요. 다시 시도해 주세요.', 'is-error');
+      return true;
+    }
+    var filename = 'divecolor_' + nowStamp() + '.mp4';
+    state.exportResult = {
+      blob: blob, filename: filename, mime: 'video/mp4', size: blob.size,
+      duration: duration, width: info.width, height: info.height,
+      codec: info.codec, frames: info.frames, mode: 'encoder'
+    };
+    $('videoResult').hidden = false;
+    updateShareButton($('btnVideoShare'));
+    setStatus($('videoStatus'), '영상 내보내기 완료! MP4 · ' + fmtBytes(blob.size) + ' · ' + fmtTime(duration) + ' · ' + info.width + '×' + info.height + ' · ' + info.frames + '프레임 — 아래에서 저장하거나 공유하세요.', 'is-ok');
+    $('videoResult').scrollIntoView({ block: 'nearest' });
+    return true;
   }
 
   async function startVideoExport() {
@@ -2267,7 +2514,7 @@
     state.exportResult = null;
     $('videoResult').hidden = true;
 
-    if (typeof MediaRecorder === 'undefined' || typeof canvas.captureStream !== 'function') {
+    if (!encoderExportSupported() && (typeof MediaRecorder === 'undefined' || typeof canvas.captureStream !== 'function')) {
       setStatus($('videoStatus'), '이 브라우저에서는 영상 내보내기를 지원하지 않아요. 사진 저장은 그대로 쓸 수 있어요.', 'is-error');
       return;
     }
@@ -2286,15 +2533,47 @@
     setProgress(0, v.duration, '준비 중…');
     try { $('progressPanel').scrollIntoView({ block: 'nearest' }); } catch (e0) {}
 
-    // export resolution (cap 1920 for mobile memory safety)
+    // export resolution (cap 1920 for mobile memory safety; H.264 needs even dimensions)
     var sc = Math.min(1, 1920 / Math.max(state.sourceW, state.sourceH, 1));
     var ew = Math.max(2, Math.round(state.sourceW * sc));
     var eh = Math.max(2, Math.round(state.sourceH * sc));
+    ew -= ew % 2; eh -= eh % 2;
+    if (ew < 2) ew = 2;
+    if (eh < 2) eh = 2;
     state.exportW = ew; state.exportH = eh;
 
     try { v.pause(); } catch (e1) {}
     if (v.currentTime > 0.01) {
       await seekVideo(v, 0);
+    }
+
+    // v7: offline frame-by-frame VideoEncoder + mp4-muxer (preferred)
+    if (encoderExportSupported()) {
+      var encHandled = false;
+      try {
+        encHandled = await exportVideoWithEncoder(v);
+      } catch (eEnc0) {
+        if (state.exportMode === 'encoder') {
+          try { if (state.exportEncoder && state.exportEncoder.state !== 'closed') state.exportEncoder.close(); } catch (eEnc1) {}
+          state.exportEncoder = null;
+          var emsg0 = '영상 내보내기에 실패했어요: ' + (eEnc0 && eEnc0.message ? eEnc0.message : eEnc0);
+          cleanupAfterVideoExport();
+          setStatus($('videoStatus'), emsg0, 'is-error');
+          setBanner(emsg0, 'is-error');
+          return;
+        }
+        encHandled = false;
+      }
+      if (encHandled) return;
+      // No supported H.264 encoder config -> MediaRecorder fallback below.
+      if (typeof MediaRecorder === 'undefined' || typeof canvas.captureStream !== 'function') {
+        cleanupAfterVideoExport();
+        setStatus($('videoStatus'), '이 브라우저에서는 영상 내보내기를 지원하지 않아요. 사진 저장은 그대로 쓸 수 있어요.', 'is-error');
+        return;
+      }
+      $('progressPanel').hidden = false;
+      setExportBadge('영상 준비 중…');
+      setProgress(0, v.duration, '준비 중…');
     }
 
     canvas.width = ew; canvas.height = eh;
@@ -2330,6 +2609,8 @@
     if (!created) { failVideoExport('이 브라우저에서 지원하는 영상 저장 형식이 없어요.'); return; }
     var rec = created.rec;
     state.recorder = rec;
+    state.exportMode = 'recorder';
+    state.exportInfo = { engine: state.videoEngine || (v.isWebCodecs ? 'webcodecs' : 'element'), mode: 'recorder', codec: created.mime || '', width: ew, height: eh, frames: 0 };
     state.recMime = created.mime || rec.mimeType || '';
     state.chunks = [];
     var chunksLocal = state.chunks;
@@ -2367,10 +2648,14 @@
       var v = state.videoEl;
       if (!v || v.readyState < 2) return;
       if (state.exporting) {
-        if (rendererKind === 'webgl') updateVideoTexture(v);
-        renderInternal(true);
-        composeExportFrame();
-        updateExportProgress();
+        if (state.exportMode === 'encoder') {
+          // v7 offline encoder export drives its own per-frame rendering and progress.
+        } else {
+          if (rendererKind === 'webgl') updateVideoTexture(v);
+          renderInternal(true);
+          composeExportFrame();
+          updateExportProgress();
+        }
       } else {
         var t = v.currentTime;
         // Redraw on every playing/seeking frame, on seek/first-frame requests, and when the time changes.
@@ -2643,10 +2928,15 @@
           watermarkOn: state.watermarkOn, watermarkText: state.watermarkText,
           exporting: state.exporting, renderer: rendererKind, maxTexSize: maxTexSize,
           audioAttached: state.audioAttached,
+          exportMode: state.exportMode,
+          exportInfo: state.exportInfo,
+          encoderExportSupported: encoderExportSupported(),
           exportResult: state.exportResult ? {
             filename: state.exportResult.filename, size: state.exportResult.size,
             mime: state.exportResult.mime, duration: state.exportResult.duration,
-            width: state.exportResult.width, height: state.exportResult.height
+            width: state.exportResult.width, height: state.exportResult.height,
+            codec: state.exportResult.codec || '', frames: state.exportResult.frames || 0,
+            mode: state.exportResult.mode || ''
           } : null,
           videoTime: state.videoEl ? state.videoEl.currentTime : null,
           videoDuration: state.videoEl ? state.videoEl.duration : null,
