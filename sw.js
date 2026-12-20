@@ -2,7 +2,7 @@
  * Network-first for HTML/JS/CSS so updates arrive immediately; cache as offline fallback.
  * Icons are cache-first.
  */
-const CACHE_NAME = 'divecolor-v1';
+const CACHE_NAME = 'divecolor-v2';
 const CORE_ASSETS = [
   './',
   './index.html',

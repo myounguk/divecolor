@@ -96,7 +96,9 @@
     audioAttached: false,
     lastVideoTime: -1,
     needsRedraw: false,
-    seekDragging: false
+    seekDragging: false,
+    videoWarming: false,       // silent first-frame warm-up decode in progress (iOS Safari)
+    videoPlayRequested: false  // user pressed Play (or export started) — warm-up must not pause
   };
 
   var canvas, stage;
@@ -704,10 +706,14 @@
   /* --------------------------------------------------------- media loading */
   function disposeMedia() {
     if (state.videoEl) {
-      try { state.videoEl.pause(); } catch (e) {}
-      try { state.videoEl.removeAttribute('src'); state.videoEl.load(); } catch (e2) {}
+      var oldV = state.videoEl;
       state.videoEl = null;
+      try { oldV.pause(); } catch (e) {}
+      try { oldV.removeAttribute('src'); oldV.load(); } catch (e2) {}
+      try { if (oldV.parentNode) oldV.parentNode.removeChild(oldV); } catch (e3) {}
     }
+    state.videoWarming = false;
+    state.videoPlayRequested = false;
     if (state.videoURL) { try { URL.revokeObjectURL(state.videoURL); } catch (e3) {} state.videoURL = null; }
     if (state.imgURL) { try { URL.revokeObjectURL(state.imgURL); } catch (e4) {} state.imgURL = null; }
     if (state.imgSource && typeof ImageBitmap !== 'undefined' && state.imgSource instanceof ImageBitmap) {
@@ -808,6 +814,17 @@
     }
   }
 
+  // iOS Safari only decodes frames from a <video> that is attached to the document and is NOT
+  // display:none / visibility:hidden. Keep it in the DOM as a tiny transparent fixed layer.
+  var HIDDEN_VIDEO_CSS = 'position:fixed;top:0;left:0;width:2px;height:2px;opacity:0.001;margin:0;padding:0;border:0;pointer-events:none;z-index:-1;';
+
+  function attachHiddenVideo(v) {
+    v.style.cssText = HIDDEN_VIDEO_CSS;
+    v.setAttribute('aria-hidden', 'true');
+    v.setAttribute('tabindex', '-1');
+    (document.body || document.documentElement).appendChild(v);
+  }
+
   function loadVideoFile(file) {
     var url;
     try { url = URL.createObjectURL(file); } catch (e) { showMediaError('영상을 열지 못했어요.'); return; }
@@ -817,15 +834,26 @@
     setExportHint('영상을 불러오는 중…', '');
     state.videoURL = url;
     var v = document.createElement('video');
+    // These must be in place BEFORE v.src: iOS Safari needs muted + playsinline to decode/play.
+    v.muted = true;
+    v.defaultMuted = true;
+    v.setAttribute('muted', '');
     v.playsInline = true;
     v.setAttribute('playsinline', '');
     v.setAttribute('webkit-playsinline', '');
+    v.setAttribute('disablepictureinpicture', '');
     v.preload = 'auto';
     v.controls = false;
     v.loop = false;
+    attachHiddenVideo(v);
     v.src = url;
     state.videoEl = v;
     var metaDone = false;
+    var warmTimer = 0;
+
+    function clearWarmTimer() {
+      if (warmTimer) { clearTimeout(warmTimer); warmTimer = 0; }
+    }
 
     function onMeta() {
       if (metaDone) return;
@@ -855,8 +883,11 @@
       $('longNote').hidden = !(isFinite(v.duration) && v.duration > 60);
       setPlayIcon(false);
 
+      var analysed = false;
       function startAnalysis() {
-        if (state.mediaType !== 'video') return;
+        if (state.mediaType !== 'video' || state.videoEl !== v) return;
+        if (analysed || v.readyState < 2) return;
+        analysed = true;
         try {
           if (rendererKind === 'webgl') updateVideoTexture(v);
           if (rendererKind === 'canvas2d') renderInternal(false);
@@ -866,8 +897,62 @@
           applyPreset('deep');
         }
       }
+
+      // ---- silent first-frame warm-up decode (iOS Safari) ----
+      // preload="auto" alone never decodes a frame on iPhone; a muted play() does.
+      function finishWarmup() {
+        clearWarmTimer();
+        v.removeEventListener('loadeddata', onWarmFrame);
+        v.removeEventListener('canplay', onWarmFrame);
+        v.removeEventListener('playing', onWarmFrame);
+        v.removeEventListener('seeked', onWarmFrame);
+        state.videoWarming = false;
+        if (state.mediaType !== 'video' || state.videoEl !== v) return;
+        var userPlaying = state.videoPlayRequested || state.exporting;
+        if (!userPlaying) {
+          try { if (!v.paused && !v.ended) v.pause(); } catch (e1) {}
+          if (v.currentTime > 0.01) {
+            try { v.currentTime = 0; } catch (e2) {}
+          }
+          setPlayIcon(false);
+        }
+        startAnalysis();
+        state.needsRedraw = true;
+        updateVideoTimeUI();
+      }
+      function onWarmFrame() {
+        if (v.readyState >= 2) finishWarmup();
+      }
+      function beginWarmup() {
+        if (v.readyState >= 2) { startAnalysis(); return; }
+        state.videoWarming = true;
+        v.addEventListener('loadeddata', onWarmFrame);
+        v.addEventListener('canplay', onWarmFrame);
+        v.addEventListener('playing', onWarmFrame);
+        v.addEventListener('seeked', onWarmFrame);
+        // Safety net: if play() produced no frame (blocked), a seek also makes Safari decode one.
+        warmTimer = setTimeout(function () {
+          if (state.mediaType !== 'video' || state.videoEl !== v) return;
+          if (v.readyState >= 2) { finishWarmup(); return; }
+          try { v.currentTime = Math.min(0.05, (isFinite(v.duration) ? v.duration : 1) / 2); } catch (e) {}
+        }, 1200);
+        try {
+          var pr = v.play();
+          if (pr && pr.catch) pr.catch(function () {
+            // Muted autoplay was blocked: fall back to a seek, which forces a decode too.
+            try { v.currentTime = Math.min(0.05, (isFinite(v.duration) ? v.duration : 1) / 2); } catch (e) {}
+          });
+        } catch (e) {
+          try { v.currentTime = 0.01; } catch (e2) {}
+        }
+      }
+
       if (v.readyState >= 2) startAnalysis();
-      else v.addEventListener('loadeddata', startAnalysis, { once: true });
+      else beginWarmup();
+      // Fallbacks in case loadeddata was missed (cached metadata, background tab)
+      v.addEventListener('loadeddata', startAnalysis);
+      v.addEventListener('canplay', startAnalysis);
+      v.addEventListener('seeked', startAnalysis);
 
       updateExportUI();
       clearMediaError();
@@ -877,14 +962,30 @@
     v.addEventListener('error', function () {
       if (metaDone) return;
       metaDone = true;
+      clearWarmTimer();
+      state.videoWarming = false;
       showMediaError('영상을 불러오지 못했어요. 다른 영상으로 시도해 주세요.');
       disposeMedia();
       showMediaUI(false);
       updateExportUI();
     });
-    v.addEventListener('play', function () { setPlayIcon(true); });
-    v.addEventListener('pause', function () { setPlayIcon(false); });
+    v.addEventListener('play', function () {
+      if (state.videoEl !== v) return;
+      // The silent warm-up play() must not flip the button to ⏸.
+      if (!state.videoWarming || state.videoPlayRequested) setPlayIcon(true);
+    });
+    v.addEventListener('pause', function () {
+      if (state.videoEl !== v) return;
+      if (!state.videoWarming) setPlayIcon(false);
+    });
+    v.addEventListener('seeked', function () {
+      if (state.videoEl !== v) return;
+      state.needsRedraw = true;
+      if (!state.exporting) updateVideoTimeUI();
+    });
     v.addEventListener('ended', function () {
+      if (state.videoEl !== v) return;
+      state.videoPlayRequested = false;
       setPlayIcon(false);
       if (state.exporting && state.recorder) {
         setExportBadge('마무리 중…');
@@ -892,6 +993,7 @@
       }
     });
     v.addEventListener('timeupdate', function () {
+      if (state.videoEl !== v) return;
       if (!state.exporting) updateVideoTimeUI();
     });
     try { v.load(); } catch (e) {}
@@ -1591,15 +1693,22 @@
     return false;
   }
 
-  function recorderCandidates() {
+  function recorderCandidates(hasAudio) {
     if (typeof MediaRecorder === 'undefined') return [];
-    var mp4 = [
+    var mp4 = hasAudio ? [
       'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
       'video/mp4;codecs=avc1.4D401F,mp4a.40.2',
       'video/mp4;codecs=avc1,mp4a.40.2',
       'video/mp4'
+    ] : [
+      'video/mp4;codecs=avc1.42E01E',
+      'video/mp4;codecs=avc1.4D401F',
+      'video/mp4;codecs=avc1',
+      'video/mp4'
     ];
-    var webm = ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'];
+    var webm = hasAudio
+      ? ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm']
+      : ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'];
     var order = isSafariLike() ? mp4.concat(webm) : webm.concat(mp4);
     var out = [];
     for (var i = 0; i < order.length; i++) {
@@ -1609,10 +1718,14 @@
   }
 
   function createRecorder(stream, bitrate) {
-    var list = recorderCandidates();
+    var hasAudio = false;
+    try { hasAudio = stream.getAudioTracks().length > 0; } catch (e0) {}
+    var list = recorderCandidates(hasAudio);
     for (var i = 0; i < list.length; i++) {
       try {
-        return { rec: new MediaRecorder(stream, { mimeType: list[i], videoBitsPerSecond: bitrate, audioBitsPerSecond: 128000 }), mime: list[i] };
+        var opts = { mimeType: list[i], videoBitsPerSecond: bitrate };
+        if (hasAudio) opts.audioBitsPerSecond = 128000;
+        return { rec: new MediaRecorder(stream, opts), mime: list[i] };
       } catch (e1) {
         try { return { rec: new MediaRecorder(stream, { mimeType: list[i] }), mime: list[i] }; } catch (e2) {}
       }
@@ -1647,7 +1760,11 @@
         audioGraph.src.connect(audioGraph.ctx.destination);
       }
       if (audioGraph.ctx.state === 'suspended') {
-        try { await audioGraph.ctx.resume(); } catch (e) {}
+        // Do not await: on iOS a resume() outside a direct gesture can stay pending forever.
+        try {
+          var rp = audioGraph.ctx.resume();
+          if (rp && rp.catch) rp.catch(function () {});
+        } catch (e) {}
       }
       var tracks = audioGraph.dest.stream.getAudioTracks();
       if (tracks && tracks.length) {
@@ -1709,6 +1826,7 @@
     state.exporting = false;
     state.exportCancelled = false;
     state.exportError = '';
+    state.videoPlayRequested = false;
     $('progressPanel').hidden = true;
     document.body.classList.remove('is-exporting');
     setExportBadge('');
@@ -1794,6 +1912,7 @@
     state.exporting = true;
     state.exportCancelled = false;
     state.exportError = '';
+    state.videoPlayRequested = true;
     document.body.classList.add('is-exporting');
     setExportBadge('영상 준비 중…');
     $('progressPanel').hidden = false;
@@ -1856,9 +1975,12 @@
     }
 
     setExportBadge('영상 내보내는 중…');
+    // Audio needs the element unmuted (the element was muted for the iOS warm-up decode).
+    try { v.muted = false; } catch (eU) {}
     try {
       await v.play();
     } catch (ePlay) {
+      // iOS may block audible playback outside a direct gesture: retry muted so the video still exports.
       try { v.muted = true; await v.play(); }
       catch (ePlay2) { failVideoExport('영상 재생을 시작하지 못했어요. 다시 시도해 주세요.'); return; }
     }
@@ -1878,7 +2000,8 @@
         updateExportProgress();
       } else {
         var t = v.currentTime;
-        if (t !== state.lastVideoTime || state.needsRedraw) {
+        // Redraw on every playing/seeking frame, on seek/first-frame requests, and when the time changes.
+        if (!v.paused || v.seeking || state.needsRedraw || t !== state.lastVideoTime) {
           state.lastVideoTime = t;
           state.needsRedraw = false;
           if (rendererKind === 'webgl') updateVideoTexture(v);
@@ -2017,11 +2140,28 @@
       var v = state.videoEl;
       if (!v || state.exporting) return;
       if (audioGraph.ctx && audioGraph.ctx.state === 'suspended') { try { audioGraph.ctx.resume(); } catch (e) {} }
-      if (v.paused) {
+      if (v.paused || state.videoWarming) {
+        state.videoPlayRequested = true;
+        state.videoWarming = false;
         if (v.ended) { try { v.currentTime = 0; } catch (e2) {} }
-        var pr = v.play();
-        if (pr && pr.catch) pr.catch(function () { /* ignore */ });
+        // Playback starts muted only for the warm-up decode; unmute inside this user gesture.
+        try { v.muted = false; } catch (e3) {}
+        var pr = null;
+        try { pr = v.play(); } catch (e4) {}
+        var onPlayFail = function (err) {
+          if (state.videoEl !== v) return;
+          if (err && err.name === 'NotAllowedError') {
+            // iOS refused audible playback: retry muted so playback & canvas redraw still work.
+            try { v.muted = true; } catch (e5) {}
+            var pr2 = null;
+            try { pr2 = v.play(); } catch (e6) {}
+            if (pr2 && pr2.then) pr2.then(function () { if (state.videoEl === v) setPlayIcon(true); }).catch(function () {});
+          }
+        };
+        if (pr && pr.then) pr.then(function () { if (state.videoEl === v) setPlayIcon(true); }).catch(onPlayFail);
+        else if (!v.paused) setPlayIcon(true);
       } else {
+        state.videoPlayRequested = false;
         v.pause();
       }
     });

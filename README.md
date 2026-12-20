@@ -38,7 +38,7 @@ index.html          화면 구조 (외부 라이브러리 없음)
 style.css           딥씨 다크 테마 스타일
 app.js              WebGL 셰이더 · Canvas2D 대체 · 분석 · UI · 내보내기
 manifest.json       PWA 매니페스트
-sw.js               서비스 워커 — HTML/JS/CSS 는 network-first, 아이콘은 cache-first (cache: divecolor-v1)
+sw.js               서비스 워커 — HTML/JS/CSS 는 network-first, 아이콘은 cache-first (cache: divecolor-v2)
 icon-192.png        192px 아이콘
 icon-512.png        512px 아이콘 (maskable 겸용)
 apple-touch-icon.png 180px 홈 화면 아이콘
@@ -55,7 +55,8 @@ apple-touch-icon.png 180px 홈 화면 아이콘
 ## 개발 메모
 
 - 외부 런타임 의존성 0 — 모든 코드가 이 저장소 안에 있습니다.
-- 서비스 워커는 HTML·JS·CSS를 **network-first**로 받아와 업데이트가 바로 반영되고, 오프라인일 때만 캐시를 씁니다. 아이콘만 cache-first입니다. 정적 파일을 크게 바꾸면 `sw.js`의 `CACHE_NAME`을 올려 주세요(`divecolor-v1` → `v2`).
+- 서비스 워커는 HTML·JS·CSS를 **network-first**로 받아와 업데이트가 바로 반영되고, 오프라인일 때만 캐시를 씁니다. 아이콘만 cache-first입니다. 정적 파일을 크게 바꾸면 `sw.js`의 `CACHE_NAME`을 올려 주세요(`divecolor-v2` → `v3`).
+- **아이폰 Safari 영상 대응**: 미리보기용 `<video>`는 `display:none`이 아닌 투명 2px 레이어로 DOM(`body`)에 붙여 두고(연결되지 않거나 숨긴 `<video>`는 iOS가 디코딩하지 않음), `muted`·`playsinline`·`webkit-playsinline`을 `src` 지정 전에 설정합니다. 메타데이터가 오면 소리 없는 `play()`로 첫 프레임을 워밍업 디코딩한 뒤 자동으로 일시정지·0초로 되돌리고 자동 분석을 실행합니다. 재생 버튼을 누르면 사용자 제스처 안에서 음소거를 해제해 재생하고, `NotAllowedError`가 나면 음소거 상태로 재시도합니다. 영상 내보내기 중에는 음소거를 해제해 WebAudio로 소리를 실어 보내고(오디오 트랙이 없거나 iOS가 막으면 무음으로 내보냄), `loop()`은 `!paused || seeking || needsRedraw`일 때마다 텍스처를 갱신합니다.
 - 사진은 `createImageBitmap(..., {imageOrientation:'from-image'})`로 디코딩해 아이폰 세로 사진의 EXIF 회전을 반영합니다.
 - 영상 출력 형식: iOS/Safari는 `video/mp4`(가능하면 H.264/AAC), Chrome·Android·Firefox는 `video/webm`(VP9/Opus)을 우선 선택하고, 안 되면 지원되는 형식으로 자동 대체합니다.
 - 내보낸 WebM(MediaRecorder 산출물)은 컨테이너에 길이(Duration) 메타데이터가 없는 경우가 있지만, 재생·탐색·디코딩에는 문제가 없습니다. MP4에는 길이가 기록됩니다.
