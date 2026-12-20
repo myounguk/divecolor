@@ -99,8 +99,9 @@
     seekDragging: false,
     videoWarming: false,       // silent first-frame warm-up decode in progress (iOS Safari)
     videoPlayRequested: false, // user pressed Play (or export started) — warm-up must not pause
-    metaFallbackTimer: 0,      // 3.5s timer → re-read the picker File into a Blob if metadata stalls (iOS Safari)
-    metaGiveUpTimer: 0,        // 8s final timeout → clear error instead of hanging on '영상을 불러오는 중…'
+    metaFallbackTimer: 0,      // 2.5s (video/quicktime) / 3.5s timer → re-read the picker File into a video/mp4 Blob if metadata stalls (iOS Safari)
+    metaDataTimer: 0,          // 6.5s timer → second fallback via FileReader data: URL (≤30MB), bypasses WebKit's blob: media loader
+    metaGiveUpTimer: 0,        // 15s final timeout → clear error instead of hanging on '영상을 불러오는 중…'
     metaZeroTimer: 0           // 2s grace after metadata with videoWidth === 0 (wait for resize/loadeddata/canplay)
   };
 
@@ -709,6 +710,7 @@
   /* --------------------------------------------------------- media loading */
   function clearMetaTimers() {
     if (state.metaFallbackTimer) { clearTimeout(state.metaFallbackTimer); state.metaFallbackTimer = 0; }
+    if (state.metaDataTimer) { clearTimeout(state.metaDataTimer); state.metaDataTimer = 0; }
     if (state.metaGiveUpTimer) { clearTimeout(state.metaGiveUpTimer); state.metaGiveUpTimer = 0; }
     if (state.metaZeroTimer) { clearTimeout(state.metaZeroTimer); state.metaZeroTimer = 0; }
   }
@@ -825,8 +827,11 @@
   }
 
   // iOS Safari only decodes frames from a <video> that is attached to the document and is NOT
-  // display:none / visibility:hidden. Keep it in the DOM as a tiny transparent fixed layer.
-  var HIDDEN_VIDEO_CSS = 'position:fixed;top:0;left:0;width:2px;height:2px;opacity:0.001;margin:0;padding:0;border:0;pointer-events:none;z-index:-1;';
+  // display:none / visibility:hidden. WebKit's power-saving heuristics on iOS 17/18 can also
+  // suspend a <video> that sits behind the page (z-index:-1) or is nearly invisible (opacity
+  // 0.001). Keep it as a tiny but genuinely on-screen, visible fixed layer: 16x16, opacity 0.02,
+  // z-index 0 (never -1).
+  var HIDDEN_VIDEO_CSS = 'position:fixed;top:0;left:0;width:16px;height:16px;opacity:0.02;margin:0;padding:0;border:0;pointer-events:none;z-index:0;';
 
   function attachHiddenVideo(v) {
     v.style.cssText = HIDDEN_VIDEO_CSS;
@@ -860,11 +865,25 @@
     state.videoEl = v;
     var metaDone = false;
     var warmTimer = 0;
-    var fallbackStarted = false;
     var fileTypeLabel = (file && (file.type || file.name)) || '알 수 없는 형식';
+    var fileType = ((file && file.type) || '').toLowerCase();
+    var fileName = (file && file.name) || '';
+    // iPhone Photos gives video/quicktime (.MOV): WebKit's blob: media loader often stalls on it.
+    var isQuickTime = fileType === 'video/quicktime' || /\.mov$/i.test(fileName);
+    var fileSize = (file && file.size) || 0;
+    // Source stages, in order of attempt:
+    //   'initial'  → blob: URL straight from the picker File
+    //   'mp4blob'  → file.arrayBuffer() → Blob forced to video/mp4 (≤150MB)
+    //   'dataurl'  → FileReader data: URL with quicktime prefix rewritten to video/mp4 (≤30MB)
+    var stage = 'initial';
 
     function clearWarmTimer() {
       if (warmTimer) { clearTimeout(warmTimer); warmTimer = 0; }
+    }
+
+    // Compact diagnostics for the final timeout so a stubborn device tells us what failed.
+    function diag() {
+      return 'rs=' + v.readyState + ', ns=' + v.networkState + ', ' + (fileSize ? (fileSize / 1048576).toFixed(1) : '?') + 'MB';
     }
 
     // Ends the '영상을 불러오는 중…' wait with a clear error and full cleanup.
@@ -878,6 +897,65 @@
       disposeMedia();
       showMediaUI(false);
       updateExportUI();
+    }
+
+    // Swap the <video> source while keeping the same element (and its listeners).
+    function swapVideoSource(newSrc, newObjectURL) {
+      var oldURL = state.videoURL;
+      state.videoURL = newObjectURL || null;
+      state.videoWarming = true;
+      try { v.src = newSrc; } catch (e) {}
+      if (oldURL && oldURL !== newObjectURL) { try { URL.revokeObjectURL(oldURL); } catch (e1) {} }
+      try { v.load(); } catch (e2) {}
+      try {
+        var wpf = v.play();
+        if (wpf && wpf.catch) wpf.catch(function () {});
+      } catch (e3) {}
+    }
+
+    // Fallback 1: re-read the picker File and rebuild a Blob with MIME forced to video/mp4
+    // (for video/quicktime). Returns true when the fallback was started.
+    function runArrayBufferFallback() {
+      if (metaDone || stage !== 'initial' || state.videoEl !== v) return false;
+      if (!(file && fileSize > 0 && fileSize <= 150 * 1024 * 1024 && typeof file.arrayBuffer === 'function')) return false;
+      stage = 'mp4blob';
+      setExportHint('영상을 변환해 불러오는 중…', '');
+      try {
+        file.arrayBuffer().then(function (buf) {
+          if (metaDone || state.videoEl !== v || stage !== 'mp4blob') return;
+          try {
+            var blobType = isQuickTime ? 'video/mp4' : (fileType || 'video/mp4');
+            var newBlob = new Blob([buf], { type: blobType });
+            var newURL = URL.createObjectURL(newBlob);
+            swapVideoSource(newURL, newURL);
+          } catch (e4) { /* final timeout reports the failure */ }
+        }).catch(function () { /* keep waiting for the data: URL / give-up timers */ });
+      } catch (e5) {}
+      return true;
+    }
+
+    // Fallback 2: FileReader data: URL (≤30MB) skips WebKit's blob: media loader entirely;
+    // rewrite a data:video/quicktime; prefix to data:video/mp4;. Returns true when started.
+    function runDataUrlFallback() {
+      if (metaDone || stage === 'dataurl' || state.videoEl !== v) return false;
+      if (!(file && fileSize > 0 && fileSize <= 30 * 1024 * 1024 && typeof FileReader !== 'undefined')) return false;
+      stage = 'dataurl';
+      setExportHint('영상을 변환해 불러오는 중…', '');
+      try {
+        var fr = new FileReader();
+        fr.onload = function () {
+          if (metaDone || state.videoEl !== v || stage !== 'dataurl') return;
+          try {
+            var dataUrl = String(fr.result || '');
+            dataUrl = dataUrl.replace(/^data:video\/quicktime;/i, 'data:video/mp4;');
+            if (isQuickTime && /^data:[^;,]*;/i.test(dataUrl) && !/^data:video\/mp4;/i.test(dataUrl)) dataUrl = dataUrl.replace(/^data:[^;,]*;/i, 'data:video/mp4;');
+            swapVideoSource(dataUrl, null);
+          } catch (e6) { /* final timeout reports the failure */ }
+        };
+        fr.onerror = function () { /* keep waiting for the give-up timer */ };
+        fr.readAsDataURL(file);
+      } catch (e7) {}
+      return true;
     }
 
     function onMeta() {
@@ -996,7 +1074,11 @@
     v.addEventListener('resize', onMeta);
     v.addEventListener('durationchange', onMeta);
     v.addEventListener('error', function () {
-      failMeta('영상을 불러오지 못했어요. 다른 영상으로 시도해 주세요.');
+      if (metaDone || state.videoEl !== v) return;
+      // The initial blob: errored (or a fallback errored) → try the next fallback before giving up.
+      if (runArrayBufferFallback()) return;
+      if (runDataUrlFallback()) return;
+      failMeta('영상을 불러오지 못했어요 (' + fileTypeLabel + ', ' + diag() + '). 다른 영상으로 시도해 주세요.');
     });
     v.addEventListener('play', function () {
       if (state.videoEl !== v) return;
@@ -1025,45 +1107,37 @@
       if (state.videoEl !== v) return;
       if (!state.exporting) updateVideoTimeUI();
     });
-    // ---- v3: iOS Safari can stall a lazy Photos-picker File blob before loadedmetadata ----
+    // ---- v4: iOS Safari can stall a lazy Photos-picker File blob (and video/quicktime blobs) ----
     // Kick loading/decoding right away: the muted play() call (still inside the file-picker
     // gesture) nudges WebKit's media loader to actually read the blob: URL.
     state.videoWarming = true;
     try { v.load(); } catch (e) {}
 
-    // 3.5s: metadata still missing → re-read the File into an in-memory Blob and retry once.
-    if (file && file.size > 0 && file.size <= 150 * 1024 * 1024 && typeof file.arrayBuffer === 'function') {
+    // Fallback 1 timer: video/quicktime stalls early (2.5s); other video types keep 3.5s.
+    // Re-read the File into a Blob with type forced to video/mp4 and retry.
+    if (file && fileSize > 0 && fileSize <= 150 * 1024 * 1024 && typeof file.arrayBuffer === 'function') {
       state.metaFallbackTimer = setTimeout(function () {
         state.metaFallbackTimer = 0;
-        if (metaDone || fallbackStarted || state.videoEl !== v) return;
-        fallbackStarted = true;
-        try {
-          file.arrayBuffer().then(function (buf) {
-            if (metaDone || state.videoEl !== v) return;
-            try {
-              var newBlob = new Blob([buf], { type: file.type || 'video/mp4' });
-              var oldURL = state.videoURL;
-              state.videoURL = URL.createObjectURL(newBlob);
-              state.videoWarming = true;
-              v.src = state.videoURL;
-              if (oldURL) { try { URL.revokeObjectURL(oldURL); } catch (e1) {} }
-              try { v.load(); } catch (e2) {}
-              try {
-                var wpf = v.play();
-                if (wpf && wpf.catch) wpf.catch(function () {});
-              } catch (e3) {}
-            } catch (e4) { /* final timeout reports the failure */ }
-          }).catch(function () { /* keep waiting for the give-up timer */ });
-        } catch (e5) {}
-      }, 3500);
+        if (metaDone || state.videoEl !== v) return;
+        runArrayBufferFallback();
+      }, isQuickTime ? 2500 : 3500);
     }
 
-    // 8s: never hang forever on '영상을 불러오는 중…' — report a clear error instead.
+    // Fallback 2 timer: 6.5s — FileReader data: URL for files up to 30MB.
+    if (file && fileSize > 0 && fileSize <= 30 * 1024 * 1024 && typeof FileReader !== 'undefined') {
+      state.metaDataTimer = setTimeout(function () {
+        state.metaDataTimer = 0;
+        if (metaDone || state.videoEl !== v) return;
+        runDataUrlFallback();
+      }, 6500);
+    }
+
+    // 15s: never hang forever on '영상을 불러오는 중…' — report a clear error instead.
     state.metaGiveUpTimer = setTimeout(function () {
       state.metaGiveUpTimer = 0;
       if (metaDone || state.videoEl !== v) return;
-      failMeta('영상을 불러오지 못했어요 (' + fileTypeLabel + '). 아이폰 사진 앱에서 영상을 살짝 잘라 저장하거나 다른 영상으로 시도해 주세요.');
-    }, 8000);
+      failMeta('영상을 불러오지 못했어요 (' + fileTypeLabel + ', ' + diag() + '). 아이폰 사진 앱에서 영상을 살짝 잘라 저장하거나 다른 영상으로 시도해 주세요.');
+    }, 15000);
 
     try {
       var wp = v.play();
