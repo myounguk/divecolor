@@ -98,7 +98,10 @@
     needsRedraw: false,
     seekDragging: false,
     videoWarming: false,       // silent first-frame warm-up decode in progress (iOS Safari)
-    videoPlayRequested: false  // user pressed Play (or export started) — warm-up must not pause
+    videoPlayRequested: false, // user pressed Play (or export started) — warm-up must not pause
+    metaFallbackTimer: 0,      // 3.5s timer → re-read the picker File into a Blob if metadata stalls (iOS Safari)
+    metaGiveUpTimer: 0,        // 8s final timeout → clear error instead of hanging on '영상을 불러오는 중…'
+    metaZeroTimer: 0           // 2s grace after metadata with videoWidth === 0 (wait for resize/loadeddata/canplay)
   };
 
   var canvas, stage;
@@ -704,7 +707,14 @@
   }
 
   /* --------------------------------------------------------- media loading */
+  function clearMetaTimers() {
+    if (state.metaFallbackTimer) { clearTimeout(state.metaFallbackTimer); state.metaFallbackTimer = 0; }
+    if (state.metaGiveUpTimer) { clearTimeout(state.metaGiveUpTimer); state.metaGiveUpTimer = 0; }
+    if (state.metaZeroTimer) { clearTimeout(state.metaZeroTimer); state.metaZeroTimer = 0; }
+  }
+
   function disposeMedia() {
+    clearMetaTimers();
     if (state.videoEl) {
       var oldV = state.videoEl;
       state.videoEl = null;
@@ -850,21 +860,43 @@
     state.videoEl = v;
     var metaDone = false;
     var warmTimer = 0;
+    var fallbackStarted = false;
+    var fileTypeLabel = (file && (file.type || file.name)) || '알 수 없는 형식';
 
     function clearWarmTimer() {
       if (warmTimer) { clearTimeout(warmTimer); warmTimer = 0; }
     }
 
-    function onMeta() {
+    // Ends the '영상을 불러오는 중…' wait with a clear error and full cleanup.
+    function failMeta(msg) {
       if (metaDone) return;
       metaDone = true;
+      clearWarmTimer();
+      clearMetaTimers();
+      state.videoWarming = false;
+      showMediaError(msg);
+      disposeMedia();
+      showMediaUI(false);
+      updateExportUI();
+    }
+
+    function onMeta() {
+      if (metaDone || state.videoEl !== v) return;
+      // iOS can fire loadedmetadata before the dimensions are decoded (videoWidth === 0).
+      // Wait for resize / loadeddata / canplay for up to 2s before calling it unplayable.
       if (!v.videoWidth || !v.videoHeight) {
-        showMediaError('이 영상은 브라우저에서 재생할 수 없는 형식이에요. 아이폰에서 찍은 MP4/MOV를 권장해요.');
-        disposeMedia();
-        showMediaUI(false);
-        updateExportUI();
+        if (!state.metaZeroTimer) {
+          state.metaZeroTimer = setTimeout(function () {
+            state.metaZeroTimer = 0;
+            if (metaDone || state.videoEl !== v) return;
+            failMeta('이 영상은 브라우저에서 재생할 수 없는 형식이에요. 아이폰에서 찍은 MP4/MOV를 권장해요.');
+          }, 2000);
+        }
         return;
       }
+      metaDone = true;
+      clearWarmTimer();
+      clearMetaTimers();
       state.mediaType = 'video';
       state.mediaName = file && file.name ? file.name : '영상';
       state.sourceW = v.videoWidth;
@@ -947,7 +979,7 @@
         }
       }
 
-      if (v.readyState >= 2) startAnalysis();
+      if (v.readyState >= 2) finishWarmup();
       else beginWarmup();
       // Fallbacks in case loadeddata was missed (cached metadata, background tab)
       v.addEventListener('loadeddata', startAnalysis);
@@ -959,15 +991,12 @@
     }
 
     v.addEventListener('loadedmetadata', onMeta);
+    v.addEventListener('loadeddata', onMeta);
+    v.addEventListener('canplay', onMeta);
+    v.addEventListener('resize', onMeta);
+    v.addEventListener('durationchange', onMeta);
     v.addEventListener('error', function () {
-      if (metaDone) return;
-      metaDone = true;
-      clearWarmTimer();
-      state.videoWarming = false;
-      showMediaError('영상을 불러오지 못했어요. 다른 영상으로 시도해 주세요.');
-      disposeMedia();
-      showMediaUI(false);
-      updateExportUI();
+      failMeta('영상을 불러오지 못했어요. 다른 영상으로 시도해 주세요.');
     });
     v.addEventListener('play', function () {
       if (state.videoEl !== v) return;
@@ -996,7 +1025,50 @@
       if (state.videoEl !== v) return;
       if (!state.exporting) updateVideoTimeUI();
     });
+    // ---- v3: iOS Safari can stall a lazy Photos-picker File blob before loadedmetadata ----
+    // Kick loading/decoding right away: the muted play() call (still inside the file-picker
+    // gesture) nudges WebKit's media loader to actually read the blob: URL.
+    state.videoWarming = true;
     try { v.load(); } catch (e) {}
+
+    // 3.5s: metadata still missing → re-read the File into an in-memory Blob and retry once.
+    if (file && file.size > 0 && file.size <= 150 * 1024 * 1024 && typeof file.arrayBuffer === 'function') {
+      state.metaFallbackTimer = setTimeout(function () {
+        state.metaFallbackTimer = 0;
+        if (metaDone || fallbackStarted || state.videoEl !== v) return;
+        fallbackStarted = true;
+        try {
+          file.arrayBuffer().then(function (buf) {
+            if (metaDone || state.videoEl !== v) return;
+            try {
+              var newBlob = new Blob([buf], { type: file.type || 'video/mp4' });
+              var oldURL = state.videoURL;
+              state.videoURL = URL.createObjectURL(newBlob);
+              state.videoWarming = true;
+              v.src = state.videoURL;
+              if (oldURL) { try { URL.revokeObjectURL(oldURL); } catch (e1) {} }
+              try { v.load(); } catch (e2) {}
+              try {
+                var wpf = v.play();
+                if (wpf && wpf.catch) wpf.catch(function () {});
+              } catch (e3) {}
+            } catch (e4) { /* final timeout reports the failure */ }
+          }).catch(function () { /* keep waiting for the give-up timer */ });
+        } catch (e5) {}
+      }, 3500);
+    }
+
+    // 8s: never hang forever on '영상을 불러오는 중…' — report a clear error instead.
+    state.metaGiveUpTimer = setTimeout(function () {
+      state.metaGiveUpTimer = 0;
+      if (metaDone || state.videoEl !== v) return;
+      failMeta('영상을 불러오지 못했어요 (' + fileTypeLabel + '). 아이폰 사진 앱에서 영상을 살짝 잘라 저장하거나 다른 영상으로 시도해 주세요.');
+    }, 8000);
+
+    try {
+      var wp = v.play();
+      if (wp && wp.catch) wp.catch(function () {});
+    } catch (e) {}
   }
 
   function updateVideoTexture(v) {
