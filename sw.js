@@ -1,10 +1,10 @@
-/* DiveColor · SCUBA HOLIC 수중 색 보정 — Service Worker (v8)
+/* DiveColor · SCUBA HOLIC 수중 색 보정 — Service Worker (v9)
  * v6: the fetch handler is gone on purpose. On iOS Safari an active Service Worker fetch
  * handler can interfere with blob: media loading in WebKit/AVFoundation, which broke
  * <video src="blob:..."> for iPhone .MOV files. This worker only cleans up after itself:
  * it deletes old caches, unregisters itself and stops controlling the page.
  */
-const CACHE_NAME = 'divecolor-v8';
+const CACHE_NAME = 'divecolor-v9';
 
 self.addEventListener('install', () => {
   self.skipWaiting();

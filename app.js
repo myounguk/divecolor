@@ -49,12 +49,12 @@
       gains: [1.70, 1.06, 1.00], haze: [0.05, 0.14, 0.16]
     },
     'gopro-dive': {
-      // v8: GoPro Quik 'Dive' 필터 감성 — 하이라이트/푸른 물 보호(Blue-Water Highlight Guard),
-      // 중·저휘도 피사체(바위·산호·다이버)에만 따뜻한 R(+)·약한 G(−) 복원, 약한 S커브 + 채도.
+      // v9: GoPro Quik 'Dive' 색감 — 물 마스크가 청록(G≥B)·고휘도 수면까지 잡고, 물은 휘도 기반 사파이어
+      // 그라데이션, 피사체는 2차 블랙 크러시 + 차가운 리프 비율 + 산호/갈조류에만 은은한 러스트.
       label: '🤿 고프로 Dive',
       mode: 1,
       strength: 1.00, redBoost: 1.10, tint: 0.00, blueSuppress: -0.15,
-      contrast: 1.26, saturation: 1.26, dehaze: 0.50,
+      contrast: 1.26, saturation: 1.22, dehaze: 0.50,
       gains: [1.00, 1.00, 1.00], haze: [0.03, 0.10, 0.15]
     },
     green: {
@@ -154,6 +154,7 @@
     'uniform vec3 u_gains;',
     'uniform vec3 u_haze;',
     'uniform float u_mode;',
+    'uniform vec2 u_step;',
     '',
     'float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }',
     '',
@@ -170,54 +171,57 @@
     '',
     '  vec3 c = orig;',
     '  if (u_mode > 0.5) {',
-    '    // ================= v8 🤿 고프로 Dive (GoPro Quik Dive filter feel) =================',
-    '    // 0) classify: bright open blue/cyan water vs subject (rock, coral, fish, diver)',
+    '    // ================= v9 🤿 고프로 Dive (GoPro Quik Dive filter feel, retuned for teal/emerald water) =================',
+    '    // 0) 4-tap local detail: open water is smooth, sunlit reef/algae tips are textured -> keep them as subject',
     '    float Y0 = luma(orig);',
-    '    float blueness = orig.b - orig.r;',
-    '    float gb = orig.b - orig.g;',
-    '    float waterW = smoothstep(0.16, 0.42, blueness) * smoothstep(0.48, 0.66, orig.g) * smoothstep(0.0, 0.08, gb);',
+    '    float R0 = orig.r, G0 = orig.g, B0 = orig.b;',
+    '    vec2 ddx = vec2(u_step.x, 0.0);',
+    '    vec2 ddy = vec2(0.0, u_step.y);',
+    '    float Yn = luma(clamp(texture2D(u_tex, uv + ddy).rgb, 0.0, 1.0));',
+    '    float Ys = luma(clamp(texture2D(u_tex, uv - ddy).rgb, 0.0, 1.0));',
+    '    float Yw = luma(clamp(texture2D(u_tex, uv - ddx).rgb, 0.0, 1.0));',
+    '    float Ye = luma(clamp(texture2D(u_tex, uv + ddx).rgb, 0.0, 1.0));',
+    '    float detail = (abs(Yn - Y0) + abs(Ys - Y0) + abs(Yw - Y0) + abs(Ye - Y0)) * 0.25;',
+    '    detail = detail / max((Yn + Ys + Yw + Ye) * 0.25, 0.05);',
+    '    float gate = 1.0 - smoothstep(0.04, 0.11, detail);',
+    '    // 1) water mask: bright + low-red (teal G>=B water counts) OR very bright surface glare',
+    '    float lowRed = (G0 + B0) * 0.5 - R0;',
+    '    float notRed = max(1.0 - smoothstep(0.18, 0.30, R0 / max(G0, 0.02)), smoothstep(1.06, 1.13, G0 / max(B0, 0.02)));',
+    '    float waterA = smoothstep(0.22, 0.34, lowRed) * smoothstep(0.24, 0.38, Y0) * notRed;',
+    '    float waterB = smoothstep(0.58, 0.78, Y0);',
+    '    float waterW = max(waterA, waterB) * gate;',
     '    float op = clamp(u_strength, 0.0, 1.0);',
-    '    // 1) water-veil black point: remove the milky haze first',
-    '    float deh = clamp(u_dehaze, 0.0, 1.0);',
-    '    vec3 veil = clamp(u_haze, vec3(0.0), vec3(0.55)) * deh;',
-    '    c = (orig - veil) / max(vec3(1.0) - veil, vec3(0.25));',
-    '    c = max(c, vec3(0.0));',
-    '    // 2) water: cyan -> sapphire blue (pull green down, push blue up, keep red out)',
-    '    float extraBlue = max(-u_blueSuppress, 0.0);',
-    '    float cutBlue = max(u_blueSuppress, 0.0);',
-    '    float degreen = 0.24 + 0.12 * extraBlue;',
-    '    float blueGain = 0.10 + 0.14 * extraBlue;',
-    '    c.g *= 1.0 - degreen * waterW * (1.0 - 0.8 * cutBlue);',
-    '    c.b *= 1.0 + blueGain * waterW * (1.0 - cutBlue);',
-    '    c.r *= 1.0 - 0.25 * waterW;',
-    '    // 3) subject: warm R/Orange restoration + teal/blue cast removal (never pink: R stays under G)',
-    '    float subjW = 1.0 - waterW;',
-    '    float cool = smoothstep(0.02, 0.16, c.b - c.g);',
-    '    float midS = smoothstep(0.20, 0.52, luma(c));',
-    '    float targetR = c.g * ((1.00 * midS + 0.86 * (1.0 - midS)) * (1.0 - cool) + 0.80 * cool) * (1.0 + 0.10 * u_tint);',
-    '    targetR = min(targetR, 0.92);',
-    '    float rk = clamp(u_redBoost, 0.0, 1.3) * subjW;',
-    '    c.r = mix(c.r, max(c.r, targetR), rk);',
-    '    float gOver = max(c.g - max(c.r, c.b), 0.0);',
-    '    c.g -= gOver * 0.60 * subjW;',
-    '    float bCap = c.g * ((0.90 - 0.06 * midS) + 0.22 * cool);',
-    '    float bW = subjW * 0.90;',
-    '    c.b = mix(c.b, min(c.b, bCap), bW);',
-    '    // 4) contrast S-curve around midtone pivot + saturation',
-    '    c = min(c, vec3(1.4));',
-    '    c = (c - 0.42) * u_contrast + 0.42;',
-    '    float kk = 0.22 * max(u_contrast - 1.0, 0.0);',
-    '    vec3 sc2 = clamp(c, 0.0, 1.0);',
-    '    sc2 = sc2 * sc2 * (3.0 - 2.0 * sc2);',
-    '    c = mix(c, sc2, vec3(kk));',
-    '    c = max(c, vec3(0.0));',
+    '    float bs = u_blueSuppress;',
+    '    float extraBlue = max(-bs, 0.0);',
+    '    float cutBlue = max(bs, 0.0);',
+    '    float tintS = clamp(u_tint, -1.0, 1.0);',
+    '    // 2) water: bright cyan/teal -> GoPro sapphire gradient driven by luma (B ramps to 255, G *0.95, R via exp ratio)',
+    '    float targetB = (0.42 + 0.58 * smoothstep(0.14, 0.56, Y0)) * (1.0 + 0.06 * extraBlue) * (1.0 - 0.30 * cutBlue);',
+    '    float Bw = min(max(B0, targetB), 1.0);',
+    '    float Gw = G0 * (0.95 - 0.04 * extraBlue) * (1.0 - 0.08 * tintS);',
+    '    float rRatio = clamp(0.15 * exp((Y0 - 0.55) * 4.3), 0.0, 0.86);',
+    '    float Rw = clamp(Bw * rRatio + 0.05 * max(tintS, 0.0), 0.0, 1.0);',
+    '    // 3) subject: quadratic black crush + cool reef ratios + warm rust accent only where original red survived (coral/kelp)',
+    '    float cr = clamp(u_contrast, 0.7, 1.8);',
+    '    float e = 1.0 + 5.5 * (cr - 1.0);',
+    '    float kg = 1.0 + 3.54 * (cr - 1.0);',
+    '    float Yt = min(kg * pow(max(Y0, 0.0), e), 0.90);',
+    '    float rb = clamp(u_redBoost, 0.0, 1.5);',
+    '    float warm = smoothstep(0.48, 0.80, R0 / max(G0, 0.02));',
+    '    float wAmt = warm * clamp(rb / 1.10, 0.0, 1.0);',
+    '    float rRcool = 0.42 + 0.40 * smoothstep(0.05, 0.42, Yt);',
+    '    float rBcool = 1.25 - 0.17 * smoothstep(0.10, 0.40, Yt);',
+    '    float rR = mix(rRcool, 1.30 + 0.12 * tintS, wAmt * 0.85);',
+    '    float rB = mix(rBcool, 0.86, wAmt * 0.85);',
+    '    float denom = 0.2126 * rR + 0.7152 + 0.0722 * rB;',
+    '    float Gs = Yt / denom;',
+    '    vec3 subj = vec3(rR * Gs, Gs, rB * Gs);',
+    '    c = mix(subj, vec3(Rw, Gw, Bw), waterW);',
+    '    // 4) saturation around luma + soft clip',
+    '    float dh = clamp(u_dehaze, 0.0, 1.0);',
+    '    float satE = u_saturation * (0.85 + 0.30 * dh);',
     '    float l2 = luma(c);',
-    '    c = mix(vec3(l2), c, u_saturation);',
-    '    // 5) Blue-Water Highlight Guard: bright open water never gains red (no pink / grey wash)',
-    '    float guard = smoothstep(0.06, 0.24, blueness) * smoothstep(0.42, 0.68, Y0);',
-    '    float capR = max(c.g, c.b) * 0.62;',
-    '    c.r = mix(c.r, min(c.r, capR), guard);',
-    '    c.b = mix(c.b, max(c.b, c.r * 1.05), guard);',
+    '    c = mix(vec3(l2), c, satE);',
     '    c = softClip(max(c, vec3(0.0)));',
     '    c = mix(orig, c, op);',
     '  } else {',
@@ -338,7 +342,7 @@
     gl.enableVertexAttribArray(aPos);
     gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
 
-    var names = ['u_tex', 'u_strength', 'u_redBoost', 'u_tint', 'u_blueSuppress', 'u_contrast', 'u_saturation', 'u_dehaze', 'u_split', 'u_showOriginal', 'u_gains', 'u_haze', 'u_mode'];
+    var names = ['u_tex', 'u_strength', 'u_redBoost', 'u_tint', 'u_blueSuppress', 'u_contrast', 'u_saturation', 'u_dehaze', 'u_split', 'u_showOriginal', 'u_gains', 'u_haze', 'u_mode', 'u_step'];
     for (var i = 0; i < names.length; i++) loc[names[i]] = gl.getUniformLocation(prog, names[i]);
 
     glTex = gl.createTexture();
@@ -412,6 +416,9 @@
     gl.uniform3f(loc.u_gains, p.gains[0], p.gains[1], p.gains[2]);
     gl.uniform3f(loc.u_haze, p.haze[0], p.haze[1], p.haze[2]);
     gl.uniform1f(loc.u_mode, p.mode ? 1 : 0);
+    // v9: detail-tap step in uv, identical to the Canvas2D fallback (rx = max(1, round(w * 0.0032)) px)
+    var cw = Math.max(1, canvas.width), ch = Math.max(1, canvas.height);
+    gl.uniform2f(loc.u_step, Math.max(1, Math.round(cw * 0.0032)) / cw, Math.max(1, Math.round(ch * 0.0032)) / ch);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 
@@ -421,82 +428,77 @@
     return 0.86 + 0.14 * (1 - Math.exp(-(x - 0.86) / 0.14));
   }
 
-  /* v8: 🤿 고프로 Dive (mode 1) Canvas2D fallback — mirrors the shader u_mode branch */
+  /* v9: 🤿 고프로 Dive (mode 1) Canvas2D fallback — mirrors the shader u_mode branch */
   function processRGBAGoPro(data, w, h, p, opt) {
     var op = clamp(p.strength, 0, 1.0);
-    var rb = clamp(p.redBoost, 0.0, 1.3);
-    var t = p.tint;
+    var rbRaw = clamp(p.redBoost, 0.0, 1.5);
     var bs = p.blueSuppress;
     var extraBlue = Math.max(-bs, 0), cutBlue = Math.max(bs, 0);
-    var degreen = 0.24 + 0.12 * extraBlue;
-    var blueGain = 0.10 + 0.14 * extraBlue;
-    var deh = clamp(p.dehaze, 0, 1);
-    var veilR = clamp(p.haze[0], 0, 0.55) * deh;
-    var veilG = clamp(p.haze[1], 0, 0.55) * deh;
-    var veilB = clamp(p.haze[2], 0, 0.55) * deh;
-    var invR = 1 / Math.max(1 - veilR, 0.25);
-    var invG = 1 / Math.max(1 - veilG, 0.25);
-    var invB = 1 / Math.max(1 - veilB, 0.25);
-    var contrast = p.contrast, sat = p.saturation;
-    var sK = 0.22 * Math.max(clamp(contrast - 1.0, -0.5, 0.8), 0);
+    var tintS = clamp(p.tint, -1.0, 1.0);
+    var cr = clamp(p.contrast, 0.7, 1.8);
+    var e = 1.0 + 5.5 * (cr - 1.0);
+    var kg = 1.0 + 3.54 * (cr - 1.0);
+    var dh = clamp(p.dehaze, 0.0, 1.0);
+    var satE = p.saturation * (0.85 + 0.30 * dh);
+    var wCap = clamp(rbRaw / 1.10, 0.0, 1.0);
     var split = opt.split, showOrig = opt.showOriginal, line = opt.line;
     var whiteBlend = 0.85;
-    var bW = 0.90;
+    var rx = Math.max(1, Math.round(w * 0.0032));
+    var ry = Math.max(1, Math.round(h * 0.0032));
+    var src = new Uint8ClampedArray(data); // neighbor taps read the untouched source
+    function lumAt(idx) {
+      return (0.2126 * src[idx] + 0.7152 * src[idx + 1] + 0.0722 * src[idx + 2]) / 255;
+    }
     for (var y = 0; y < h; y++) {
+      var yn = Math.max(0, y - ry), ys = Math.min(h - 1, y + ry);
       for (var x = 0; x < w; x++) {
         var i = (y * w + x) * 4;
-        var or = data[i] / 255, og = data[i + 1] / 255, ob = data[i + 2] / 255;
+        var or = src[i] / 255, og = src[i + 1] / 255, ob = src[i + 2] / 255;
         var mixedX = (x + 0.5) / w;
         if (showOrig > 0.5 || mixedX < split) {
           data[i] = or * 255; data[i + 1] = og * 255; data[i + 2] = ob * 255;
           continue;
         }
-        // 0) classify bright open blue/cyan water vs subject
+        var xw = Math.max(0, x - rx), xe = Math.min(w - 1, x + rx);
+        // 0) 4-tap local detail: open water is smooth, sunlit reef/algae tips are textured
         var Y0 = 0.2126 * or + 0.7152 * og + 0.0722 * ob;
-        var blueness = ob - or;
-        var gb = ob - og;
-        var waterW = smoothstep(0.16, 0.42, blueness) * smoothstep(0.48, 0.66, og) * smoothstep(0.0, 0.08, gb);
-        // 1) water-veil black point
-        var r = Math.max((or - veilR) * invR, 0);
-        var g = Math.max((og - veilG) * invG, 0);
-        var b = Math.max((ob - veilB) * invB, 0);
-        // 2) water: cyan -> sapphire blue
-        g *= 1 - degreen * waterW * (1 - 0.8 * cutBlue);
-        b *= 1 + blueGain * waterW * (1 - cutBlue);
-        r *= 1 - 0.25 * waterW;
-        // 3) subject: warm R/Orange restoration + teal/blue cast removal (R stays under G)
-        var subjW = 1 - waterW;
-        var cool = smoothstep(0.02, 0.16, b - g);
-        var midS = smoothstep(0.20, 0.52, 0.2126 * r + 0.7152 * g + 0.0722 * b);
-        var targetR = g * ((1.00 * midS + 0.86 * (1 - midS)) * (1 - cool) + 0.80 * cool) * (1 + 0.10 * t);
-        targetR = Math.min(targetR, 0.92);
-        var rk = rb * subjW;
-        r = r + (Math.max(r, targetR) - r) * rk;
-        var gOver = Math.max(g - Math.max(r, b), 0);
-        g -= gOver * 0.60 * subjW;
-        var bCap = g * ((0.90 - 0.06 * midS) + 0.22 * cool);
-        b = b + (Math.min(b, bCap) - b) * (subjW * bW);
-        // 4) contrast S-curve + saturation
-        r = Math.min(r, 1.4); g = Math.min(g, 1.4); b = Math.min(b, 1.4);
-        r = (r - 0.42) * contrast + 0.42;
-        g = (g - 0.42) * contrast + 0.42;
-        b = (b - 0.42) * contrast + 0.42;
-        if (sK > 0) {
-          var cr = clamp(r, 0, 1), cg = clamp(g, 0, 1), cb = clamp(b, 0, 1);
-          r = r + (cr * cr * (3 - 2 * cr) - r) * sK;
-          g = g + (cg * cg * (3 - 2 * cg) - g) * sK;
-          b = b + (cb * cb * (3 - 2 * cb) - b) * sK;
-        }
-        r = Math.max(r, 0); g = Math.max(g, 0); b = Math.max(b, 0);
+        var Yn = lumAt((yn * w + x) * 4), Ys = lumAt((ys * w + x) * 4);
+        var Yw = lumAt((y * w + xw) * 4), Ye = lumAt((y * w + xe) * 4);
+        var detail = (Math.abs(Yn - Y0) + Math.abs(Ys - Y0) + Math.abs(Yw - Y0) + Math.abs(Ye - Y0)) * 0.25;
+        detail = detail / Math.max((Yn + Ys + Yw + Ye) * 0.25, 0.05);
+        var gate = 1 - smoothstep(0.04, 0.11, detail);
+        // 1) water mask: bright + low-red (teal G>=B water counts) OR very bright surface glare
+        var lowRed = (og + ob) * 0.5 - or;
+        var rgO = or / Math.max(og, 0.02), gbO = og / Math.max(ob, 0.02);
+        var notRed = Math.max(1 - smoothstep(0.18, 0.30, rgO), smoothstep(1.06, 1.13, gbO));
+        var waterA = smoothstep(0.22, 0.34, lowRed) * smoothstep(0.24, 0.38, Y0) * notRed;
+        var waterB = smoothstep(0.58, 0.78, Y0);
+        var waterW = Math.max(waterA, waterB) * gate;
+        // 2) water: bright cyan/teal -> GoPro sapphire gradient driven by luma
+        var targetB = (0.42 + 0.58 * smoothstep(0.14, 0.56, Y0)) * (1 + 0.06 * extraBlue) * (1 - 0.30 * cutBlue);
+        var Bw = Math.min(Math.max(ob, targetB), 1);
+        var Gw = og * (0.95 - 0.04 * extraBlue) * (1 - 0.08 * tintS);
+        var rRatio = clamp(0.15 * Math.exp((Y0 - 0.55) * 4.3), 0, 0.86);
+        var Rw = clamp(Bw * rRatio + 0.05 * Math.max(tintS, 0), 0, 1);
+        // 3) subject: quadratic black crush + cool reef ratios + warm rust accent (coral/kelp only)
+        var Yt = Math.min(kg * Math.pow(Math.max(Y0, 0), e), 0.90);
+        var warm = smoothstep(0.48, 0.80, rgO);
+        var wAmt = warm * wCap;
+        var rRcool = 0.42 + 0.40 * smoothstep(0.05, 0.42, Yt);
+        var rBcool = 1.25 - 0.17 * smoothstep(0.10, 0.40, Yt);
+        var rR = rRcool + ((1.30 + 0.12 * tintS) - rRcool) * (wAmt * 0.85);
+        var rB = rBcool + (0.86 - rBcool) * (wAmt * 0.85);
+        var denom = 0.2126 * rR + 0.7152 + 0.0722 * rB;
+        var Gs = Yt / denom;
+        var Rs = rR * Gs, Bs = rB * Gs;
+        var r = Rs + (Rw - Rs) * waterW;
+        var g = Gs + (Gw - Gs) * waterW;
+        var b = Bs + (Bw - Bs) * waterW;
+        // 4) saturation around luma + soft clip
         var l2 = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        r = l2 + (r - l2) * sat;
-        g = l2 + (g - l2) * sat;
-        b = l2 + (b - l2) * sat;
-        // 5) Blue-Water Highlight Guard: bright open water never gains red
-        var guard = smoothstep(0.06, 0.24, blueness) * smoothstep(0.42, 0.68, Y0);
-        var capR = Math.max(g, b) * 0.62;
-        r = r + (Math.min(r, capR) - r) * guard;
-        b = b + (Math.max(b, r * 1.05) - b) * guard;
+        r = l2 + (r - l2) * satE;
+        g = l2 + (g - l2) * satE;
+        b = l2 + (b - l2) * satE;
         r = softClipJS(Math.max(r, 0));
         g = softClipJS(Math.max(g, 0));
         b = softClipJS(Math.max(b, 0));
@@ -903,7 +905,7 @@
       el.textContent = '자동 보정 · R×' + p.gains[0].toFixed(2) + ' G×' + p.gains[1].toFixed(2) + ' B×' + p.gains[2].toFixed(2);
       return;
     }
-    if (state.preset === 'gopro-dive') { el.textContent = '🤿 고프로 Dive · 사파이어 물빛 + 피사체 색 복원'; return; }
+    if (state.preset === 'gopro-dive') { el.textContent = '🤿 고프로 Dive · 사파이어 물빛 + 묵직한 암부·산호 러스트'; return; }
     var pr = PRESETS[state.preset];
     el.textContent = pr ? pr.label : '';
   }
