@@ -1027,6 +1027,7 @@
       var dec = await decodeImageFile(file);
       state.imgURL = dec.url || null;
       setPhotoSource(dec.source, dec.w, dec.h, file && file.name ? file.name : '사진');
+      setExportHint('', ''); // v8: clear the '사진을 불러오는 중…' banner once the photo is on screen
     } catch (e) {
       showMediaError('사진을 불러오지 못했어요. 다른 사진으로 시도해 주세요.');
     }
