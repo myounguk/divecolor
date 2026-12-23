@@ -905,7 +905,7 @@
       el.textContent = '자동 보정 · R×' + p.gains[0].toFixed(2) + ' G×' + p.gains[1].toFixed(2) + ' B×' + p.gains[2].toFixed(2);
       return;
     }
-    if (state.preset === 'gopro-dive') { el.textContent = '🤿 고프로 Dive · 사파이어 물빛 + 묵직한 암부·산호 러스트'; return; }
+    if (state.preset === 'gopro-dive') { el.textContent = '🤿 고프로 Dive · 사파이어 물빛 + 묵직한 암부·러스트'; return; }
     var pr = PRESETS[state.preset];
     el.textContent = pr ? pr.label : '';
   }
