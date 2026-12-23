@@ -584,6 +584,9 @@ input[type="range"].slider,
   transition: background 0.15s ease, color 0.15s ease;
 }
 .chip .emo { font-size: 15px; line-height: 1; }
+/* v8: 🤿 고프로 Dive — new preset stands out next to 자동 보정 */
+.chip.chip-new { border-color: rgba(125, 211, 252, 0.65); background: #0d2b47; color: #e8f6ff; }
+.chip.chip-new.is-active { border-color: transparent; color: #03131f; }
 .chip.is-active {
   background: linear-gradient(135deg, #0284c7, #38bdf8);
   border-color: transparent;

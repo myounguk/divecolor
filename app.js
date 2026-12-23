@@ -28,7 +28,7 @@
     return {
       strength: p.strength, redBoost: p.redBoost, tint: p.tint, blueSuppress: p.blueSuppress,
       contrast: p.contrast, saturation: p.saturation, dehaze: p.dehaze,
-      gains: p.gains.slice(), haze: p.haze.slice()
+      gains: p.gains.slice(), haze: p.haze.slice(), mode: p.mode ? 1 : 0
     };
   }
 
@@ -47,6 +47,15 @@
       strength: 0.95, redBoost: 0.85, tint: 0.28, blueSuppress: 0.18,
       contrast: 1.08, saturation: 1.05, dehaze: 0.42,
       gains: [1.70, 1.06, 1.00], haze: [0.05, 0.14, 0.16]
+    },
+    'gopro-dive': {
+      // v8: GoPro Quik 'Dive' 필터 감성 — 하이라이트/푸른 물 보호(Blue-Water Highlight Guard),
+      // 중·저휘도 피사체(바위·산호·다이버)에만 따뜻한 R(+)·약한 G(−) 복원, 약한 S커브 + 채도.
+      label: '🤿 고프로 Dive',
+      mode: 1,
+      strength: 1.00, redBoost: 1.10, tint: 0.00, blueSuppress: -0.15,
+      contrast: 1.26, saturation: 1.26, dehaze: 0.50,
+      gains: [1.00, 1.00, 1.00], haze: [0.03, 0.10, 0.15]
     },
     green: {
       label: '초록 물 (제주·탁한 물)',
@@ -144,6 +153,7 @@
     'uniform float u_showOriginal;',
     'uniform vec3 u_gains;',
     'uniform vec3 u_haze;',
+    'uniform float u_mode;',
     '',
     'float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }',
     '',
@@ -158,8 +168,61 @@
     '  vec2 uv = vec2(v_uv.x, 1.0 - v_uv.y);',
     '  vec3 orig = clamp(texture2D(u_tex, uv).rgb, 0.0, 1.0);',
     '',
-    '  float s = clamp(u_strength, 0.0, 1.5);',
     '  vec3 c = orig;',
+    '  if (u_mode > 0.5) {',
+    '    // ================= v8 🤿 고프로 Dive (GoPro Quik Dive filter feel) =================',
+    '    // 0) classify: bright open blue/cyan water vs subject (rock, coral, fish, diver)',
+    '    float Y0 = luma(orig);',
+    '    float blueness = orig.b - orig.r;',
+    '    float gb = orig.b - orig.g;',
+    '    float waterW = smoothstep(0.16, 0.42, blueness) * smoothstep(0.48, 0.66, orig.g) * smoothstep(0.0, 0.08, gb);',
+    '    float op = clamp(u_strength, 0.0, 1.0);',
+    '    // 1) water-veil black point: remove the milky haze first',
+    '    float deh = clamp(u_dehaze, 0.0, 1.0);',
+    '    vec3 veil = clamp(u_haze, vec3(0.0), vec3(0.55)) * deh;',
+    '    c = (orig - veil) / max(vec3(1.0) - veil, vec3(0.25));',
+    '    c = max(c, vec3(0.0));',
+    '    // 2) water: cyan -> sapphire blue (pull green down, push blue up, keep red out)',
+    '    float extraBlue = max(-u_blueSuppress, 0.0);',
+    '    float cutBlue = max(u_blueSuppress, 0.0);',
+    '    float degreen = 0.24 + 0.12 * extraBlue;',
+    '    float blueGain = 0.10 + 0.14 * extraBlue;',
+    '    c.g *= 1.0 - degreen * waterW * (1.0 - 0.8 * cutBlue);',
+    '    c.b *= 1.0 + blueGain * waterW * (1.0 - cutBlue);',
+    '    c.r *= 1.0 - 0.25 * waterW;',
+    '    // 3) subject: warm R/Orange restoration + teal/blue cast removal (never pink: R stays under G)',
+    '    float subjW = 1.0 - waterW;',
+    '    float cool = smoothstep(0.02, 0.16, c.b - c.g);',
+    '    float midS = smoothstep(0.20, 0.52, luma(c));',
+    '    float targetR = c.g * ((1.00 * midS + 0.86 * (1.0 - midS)) * (1.0 - cool) + 0.80 * cool) * (1.0 + 0.10 * u_tint);',
+    '    targetR = min(targetR, 0.92);',
+    '    float rk = clamp(u_redBoost, 0.0, 1.3) * subjW;',
+    '    c.r = mix(c.r, max(c.r, targetR), rk);',
+    '    float gOver = max(c.g - max(c.r, c.b), 0.0);',
+    '    c.g -= gOver * 0.60 * subjW;',
+    '    float bCap = c.g * ((0.90 - 0.06 * midS) + 0.22 * cool);',
+    '    float bW = subjW * 0.90;',
+    '    c.b = mix(c.b, min(c.b, bCap), bW);',
+    '    // 4) contrast S-curve around midtone pivot + saturation',
+    '    c = min(c, vec3(1.4));',
+    '    c = (c - 0.42) * u_contrast + 0.42;',
+    '    float kk = 0.22 * max(u_contrast - 1.0, 0.0);',
+    '    vec3 sc2 = clamp(c, 0.0, 1.0);',
+    '    sc2 = sc2 * sc2 * (3.0 - 2.0 * sc2);',
+    '    c = mix(c, sc2, vec3(kk));',
+    '    c = max(c, vec3(0.0));',
+    '    float l2 = luma(c);',
+    '    c = mix(vec3(l2), c, u_saturation);',
+    '    // 5) Blue-Water Highlight Guard: bright open water never gains red (no pink / grey wash)',
+    '    float guard = smoothstep(0.06, 0.24, blueness) * smoothstep(0.42, 0.68, Y0);',
+    '    float capR = max(c.g, c.b) * 0.62;',
+    '    c.r = mix(c.r, min(c.r, capR), guard);',
+    '    c.b = mix(c.b, max(c.b, c.r * 1.05), guard);',
+    '    c = softClip(max(c, vec3(0.0)));',
+    '    c = mix(orig, c, op);',
+    '  } else {',
+    '  // ================= v5 classic pipeline (auto / shallow / deep / green) =================',
+    '  float s = clamp(u_strength, 0.0, 1.5);',
     '',
     '  // 1) dehaze first: subtract the water-coloured veil estimated from the darkest pixels',
     '  float d = clamp(u_dehaze * s, 0.0, 1.0);',
@@ -220,6 +283,7 @@
     '',
     '  // 8) highlight protection and soft clip',
     '  c = softClip(max(c, vec3(0.0)));',
+    '  }',
     '',
     '  vec3 outc = c;',
     '  if (u_showOriginal > 0.5 || v_uv.x < u_split) {',
@@ -274,7 +338,7 @@
     gl.enableVertexAttribArray(aPos);
     gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
 
-    var names = ['u_tex', 'u_strength', 'u_redBoost', 'u_tint', 'u_blueSuppress', 'u_contrast', 'u_saturation', 'u_dehaze', 'u_split', 'u_showOriginal', 'u_gains', 'u_haze'];
+    var names = ['u_tex', 'u_strength', 'u_redBoost', 'u_tint', 'u_blueSuppress', 'u_contrast', 'u_saturation', 'u_dehaze', 'u_split', 'u_showOriginal', 'u_gains', 'u_haze', 'u_mode'];
     for (var i = 0; i < names.length; i++) loc[names[i]] = gl.getUniformLocation(prog, names[i]);
 
     glTex = gl.createTexture();
@@ -347,6 +411,7 @@
     gl.uniform1f(loc.u_showOriginal, showOrig);
     gl.uniform3f(loc.u_gains, p.gains[0], p.gains[1], p.gains[2]);
     gl.uniform3f(loc.u_haze, p.haze[0], p.haze[1], p.haze[2]);
+    gl.uniform1f(loc.u_mode, p.mode ? 1 : 0);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 
@@ -356,7 +421,102 @@
     return 0.86 + 0.14 * (1 - Math.exp(-(x - 0.86) / 0.14));
   }
 
+  /* v8: 🤿 고프로 Dive (mode 1) Canvas2D fallback — mirrors the shader u_mode branch */
+  function processRGBAGoPro(data, w, h, p, opt) {
+    var op = clamp(p.strength, 0, 1.0);
+    var rb = clamp(p.redBoost, 0.0, 1.3);
+    var t = p.tint;
+    var bs = p.blueSuppress;
+    var extraBlue = Math.max(-bs, 0), cutBlue = Math.max(bs, 0);
+    var degreen = 0.24 + 0.12 * extraBlue;
+    var blueGain = 0.10 + 0.14 * extraBlue;
+    var deh = clamp(p.dehaze, 0, 1);
+    var veilR = clamp(p.haze[0], 0, 0.55) * deh;
+    var veilG = clamp(p.haze[1], 0, 0.55) * deh;
+    var veilB = clamp(p.haze[2], 0, 0.55) * deh;
+    var invR = 1 / Math.max(1 - veilR, 0.25);
+    var invG = 1 / Math.max(1 - veilG, 0.25);
+    var invB = 1 / Math.max(1 - veilB, 0.25);
+    var contrast = p.contrast, sat = p.saturation;
+    var sK = 0.22 * Math.max(clamp(contrast - 1.0, -0.5, 0.8), 0);
+    var split = opt.split, showOrig = opt.showOriginal, line = opt.line;
+    var whiteBlend = 0.85;
+    var bW = 0.90;
+    for (var y = 0; y < h; y++) {
+      for (var x = 0; x < w; x++) {
+        var i = (y * w + x) * 4;
+        var or = data[i] / 255, og = data[i + 1] / 255, ob = data[i + 2] / 255;
+        var mixedX = (x + 0.5) / w;
+        if (showOrig > 0.5 || mixedX < split) {
+          data[i] = or * 255; data[i + 1] = og * 255; data[i + 2] = ob * 255;
+          continue;
+        }
+        // 0) classify bright open blue/cyan water vs subject
+        var Y0 = 0.2126 * or + 0.7152 * og + 0.0722 * ob;
+        var blueness = ob - or;
+        var gb = ob - og;
+        var waterW = smoothstep(0.16, 0.42, blueness) * smoothstep(0.48, 0.66, og) * smoothstep(0.0, 0.08, gb);
+        // 1) water-veil black point
+        var r = Math.max((or - veilR) * invR, 0);
+        var g = Math.max((og - veilG) * invG, 0);
+        var b = Math.max((ob - veilB) * invB, 0);
+        // 2) water: cyan -> sapphire blue
+        g *= 1 - degreen * waterW * (1 - 0.8 * cutBlue);
+        b *= 1 + blueGain * waterW * (1 - cutBlue);
+        r *= 1 - 0.25 * waterW;
+        // 3) subject: warm R/Orange restoration + teal/blue cast removal (R stays under G)
+        var subjW = 1 - waterW;
+        var cool = smoothstep(0.02, 0.16, b - g);
+        var midS = smoothstep(0.20, 0.52, 0.2126 * r + 0.7152 * g + 0.0722 * b);
+        var targetR = g * ((1.00 * midS + 0.86 * (1 - midS)) * (1 - cool) + 0.80 * cool) * (1 + 0.10 * t);
+        targetR = Math.min(targetR, 0.92);
+        var rk = rb * subjW;
+        r = r + (Math.max(r, targetR) - r) * rk;
+        var gOver = Math.max(g - Math.max(r, b), 0);
+        g -= gOver * 0.60 * subjW;
+        var bCap = g * ((0.90 - 0.06 * midS) + 0.22 * cool);
+        b = b + (Math.min(b, bCap) - b) * (subjW * bW);
+        // 4) contrast S-curve + saturation
+        r = Math.min(r, 1.4); g = Math.min(g, 1.4); b = Math.min(b, 1.4);
+        r = (r - 0.42) * contrast + 0.42;
+        g = (g - 0.42) * contrast + 0.42;
+        b = (b - 0.42) * contrast + 0.42;
+        if (sK > 0) {
+          var cr = clamp(r, 0, 1), cg = clamp(g, 0, 1), cb = clamp(b, 0, 1);
+          r = r + (cr * cr * (3 - 2 * cr) - r) * sK;
+          g = g + (cg * cg * (3 - 2 * cg) - g) * sK;
+          b = b + (cb * cb * (3 - 2 * cb) - b) * sK;
+        }
+        r = Math.max(r, 0); g = Math.max(g, 0); b = Math.max(b, 0);
+        var l2 = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        r = l2 + (r - l2) * sat;
+        g = l2 + (g - l2) * sat;
+        b = l2 + (b - l2) * sat;
+        // 5) Blue-Water Highlight Guard: bright open water never gains red
+        var guard = smoothstep(0.06, 0.24, blueness) * smoothstep(0.42, 0.68, Y0);
+        var capR = Math.max(g, b) * 0.62;
+        r = r + (Math.min(r, capR) - r) * guard;
+        b = b + (Math.max(b, r * 1.05) - b) * guard;
+        r = softClipJS(Math.max(r, 0));
+        g = softClipJS(Math.max(g, 0));
+        b = softClipJS(Math.max(b, 0));
+        r = or + (r - or) * op;
+        g = og + (g - og) * op;
+        b = ob + (b - ob) * op;
+        if (line && Math.abs(mixedX - split) < 0.0016) {
+          r = r + (1 - r) * whiteBlend;
+          g = g + (1 - g) * whiteBlend;
+          b = b + (1 - b) * whiteBlend;
+        }
+        data[i] = clamp(r * 255, 0, 255);
+        data[i + 1] = clamp(g * 255, 0, 255);
+        data[i + 2] = clamp(b * 255, 0, 255);
+      }
+    }
+  }
+
   function processRGBA(data, w, h, p, opt) {
+    if (p.mode === 1) { processRGBAGoPro(data, w, h, p, opt); return; }
     var strength = clamp(p.strength, 0, 1.5);
     var gR = Math.pow(Math.max(p.gains[0], 0.05), strength);
     var gG = Math.pow(Math.max(p.gains[1], 0.05), strength);
@@ -702,7 +862,8 @@
       saturation: clamp(round2(p.saturation), 0, 2),
       dehaze: clamp(round2(p.dehaze), 0, 1),
       gains: p.gains ? p.gains.slice(0, 3) : [1, 1, 1],
-      haze: p.haze ? p.haze.slice(0, 3) : [0.05, 0.2, 0.3]
+      haze: p.haze ? p.haze.slice(0, 3) : [0.05, 0.2, 0.3],
+      mode: p.mode ? 1 : 0
     };
   }
 
@@ -742,6 +903,7 @@
       el.textContent = '자동 보정 · R×' + p.gains[0].toFixed(2) + ' G×' + p.gains[1].toFixed(2) + ' B×' + p.gains[2].toFixed(2);
       return;
     }
+    if (state.preset === 'gopro-dive') { el.textContent = '🤿 고프로 Dive · 사파이어 물빛 + 피사체 색 복원'; return; }
     var pr = PRESETS[state.preset];
     el.textContent = pr ? pr.label : '';
   }
