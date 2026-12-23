@@ -205,9 +205,11 @@
     '    float cr = clamp(u_contrast, 0.7, 1.8);',
     '    float e = 1.0 + 5.5 * (cr - 1.0);',
     '    float kg = 1.0 + 3.54 * (cr - 1.0);',
-    '    float Yt = min(kg * pow(max(Y0, 0.0), e), 0.90);',
+    '    float Yt = kg * pow(max(Y0, 0.0), e);',
+    '    // soft knee: lit reef highlights never exceed ~0.42 (GoPro Dive keeps the reef heavy)',
+    '    Yt = Yt <= 0.42 ? Yt : 0.42 + 0.14 * (1.0 - exp(-(Yt - 0.42) / 0.14));',
     '    float rb = clamp(u_redBoost, 0.0, 1.5);',
-    '    float warm = smoothstep(0.48, 0.80, R0 / max(G0, 0.02));',
+    '    float warm = smoothstep(0.48, 0.80, R0 / max(G0, 0.02)) * (1.0 - smoothstep(0.42, 0.62, Y0));',
     '    float wAmt = warm * clamp(rb / 1.10, 0.0, 1.0);',
     '    float rRcool = 0.42 + 0.40 * smoothstep(0.05, 0.42, Yt);',
     '    float rBcool = 1.25 - 0.17 * smoothstep(0.10, 0.40, Yt);',
@@ -481,8 +483,10 @@
         var rRatio = clamp(0.15 * Math.exp((Y0 - 0.55) * 4.3), 0, 0.86);
         var Rw = clamp(Bw * rRatio + 0.05 * Math.max(tintS, 0), 0, 1);
         // 3) subject: quadratic black crush + cool reef ratios + warm rust accent (coral/kelp only)
-        var Yt = Math.min(kg * Math.pow(Math.max(Y0, 0), e), 0.90);
-        var warm = smoothstep(0.48, 0.80, rgO);
+        var Yt = kg * Math.pow(Math.max(Y0, 0), e);
+        // soft knee: lit reef highlights never exceed ~0.42 (GoPro Dive keeps the reef heavy)
+        if (Yt > 0.42) Yt = 0.42 + 0.14 * (1 - Math.exp(-(Yt - 0.42) / 0.14));
+        var warm = smoothstep(0.48, 0.80, rgO) * (1 - smoothstep(0.42, 0.62, Y0));
         var wAmt = warm * wCap;
         var rRcool = 0.42 + 0.40 * smoothstep(0.05, 0.42, Yt);
         var rBcool = 1.25 - 0.17 * smoothstep(0.10, 0.40, Yt);
